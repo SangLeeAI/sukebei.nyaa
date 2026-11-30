@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { PendingQbitDialog, QbitPromptDialog } from '@/components/qbit-dialogs'
+import { ConflictDialog } from '@/components/conflict-dialog'
 import { ProxySettingsDialog } from '@/components/proxy-settings-dialog'
 import { SavedQueriesDialog } from '@/components/saved-queries-dialog'
 import { categoryLabel } from '@/lib/categories'
@@ -44,7 +45,11 @@ import {
   resolveSince,
   todayYmd,
 } from '@/lib/since'
-import { downloadSelectedTorrents } from '@/lib/torrents'
+import {
+  downloadSelectedTorrents,
+  type ConflictDecisions,
+  type ConflictItem,
+} from '@/lib/torrents'
 import { isMostlyKorean, translateTexts } from '@/lib/translate'
 import { cn } from '@/lib/utils'
 
@@ -122,6 +127,14 @@ export default function App() {
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [downloading, setDownloading] = useState(false)
   const [downloadNote, setDownloadNote] = useState<string | null>(null)
+  const [conflictOpen, setConflictOpen] = useState(false)
+  const [conflictItems, setConflictItems] = useState<ConflictItem[]>([])
+  const [conflictSelected, setConflictSelected] = useState<Set<string>>(
+    () => new Set(),
+  )
+  const conflictResolverRef = useRef<
+    ((decisions: ConflictDecisions) => void) | null
+  >(null)
   const [lastDownload, setLastDownload] = useState<LastDownloadRecord | null>(
     null,
   )
@@ -302,6 +315,14 @@ export default function App() {
         onProgress: (done, total) => {
           setDownloadNote(`선택한 폴더에 저장하는 중… ${done}/${total}`)
         },
+        onConflict: (conflicts) =>
+          new Promise<ConflictDecisions>((resolve) => {
+            // 다이얼로그를 열고 사용자가 결정할 때까지 기다립니다.
+            conflictResolverRef.current = resolve
+            setConflictItems(conflicts)
+            setConflictSelected(new Set(conflicts.map((item) => item.id)))
+            setConflictOpen(true)
+          }),
       })
       if (controller.signal.aborted) {
         return
@@ -310,9 +331,22 @@ export default function App() {
         setDownloadNote('저장을 취소했어요.')
         return
       }
+      const conflictSkipped = outcome.conflictSkipped ?? 0
+      if (outcome.conflictSkipped && outcome.saved === 0) {
+        setDownloadNote(
+          `이미 있는 파일 ${conflictSkipped}개를 건너뛰었어요. 새로 받은 파일은 없어요.`,
+        )
+        return
+      }
       if (outcome.skipped > 0) {
         setDownloadNote(
           `${outcome.saved}개 토렌트를 저장했어요. ${outcome.skipped}개는 파일이 없어 건너뛰었어요.${
+            conflictSkipped > 0 ? ` 이미 있는 ${conflictSkipped}개도 건너뛰었어요.` : ''
+          }${outcome.directory ? ` (${outcome.directory})` : ''}`,
+        )
+      } else if (conflictSkipped > 0) {
+        setDownloadNote(
+          `토렌트 파일 ${outcome.saved}개를 저장했어요. 이미 있는 ${conflictSkipped}개는 건너뛰었어요.${
             outcome.directory ? ` (${outcome.directory})` : ''
           }`,
         )
@@ -1242,6 +1276,31 @@ export default function App() {
         onToggleWorking={(record) => void handleToggleWorking(record)}
       />
       <ProxySettingsDialog open={proxyOpen} onClose={() => setProxyOpen(false)} />
+      <ConflictDialog
+        open={conflictOpen}
+        items={conflictItems}
+        selected={conflictSelected}
+        onToggle={(id, checked) => {
+          setConflictSelected((current) => {
+            const next = new Set(current)
+            if (checked) {
+              next.add(id)
+            } else {
+              next.delete(id)
+            }
+            return next
+          })
+        }}
+        onSelectAll={() =>
+          setConflictSelected(new Set(conflictItems.map((item) => item.id)))
+        }
+        onClear={() => setConflictSelected(new Set())}
+        onResolve={(decisions) => {
+          setConflictOpen(false)
+          conflictResolverRef.current?.(decisions)
+          conflictResolverRef.current = null
+        }}
+      />
     </div>
   )
 }

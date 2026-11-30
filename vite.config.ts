@@ -10,7 +10,7 @@ import {
   fetchTorrentFile,
   parseTorrentId,
 } from './server/sukebei-torrent.ts'
-import { parseSaveItems, saveTorrentsToDownloads } from './server/save-torrents.ts'
+import { parseSaveItems, saveTorrentsToDownloads, findExistingDownloads, parseConflictActions } from './server/save-torrents.ts'
 import { getProxyConfig, setProxyConfig } from './server/outbound.ts'
 import {
   deleteLastDownload,
@@ -161,6 +161,29 @@ function localApiPlugin(): Plugin {
           return
         }
 
+        if (url.pathname === '/api/torrents/check') {
+          if (req.method !== 'POST') {
+            res.statusCode = 405
+            res.setHeader('Allow', 'POST')
+            res.end()
+            return
+          }
+
+          try {
+            const items = parseSaveItems(JSON.parse((await readBody(req)) || '{}'))
+            const result = await findExistingDownloads(items)
+            sendJson(res, 200, result)
+          } catch (cause) {
+            const status = cause instanceof SearchError ? cause.status : 500
+            const message =
+              cause instanceof Error
+                ? cause.message
+                : '기존 파일을 확인하지 못했어요.'
+            sendJson(res, status, { error: message })
+          }
+          return
+        }
+
         if (url.pathname === '/api/torrents/save') {
           if (req.method !== 'POST') {
             res.statusCode = 405
@@ -173,8 +196,13 @@ function localApiPlugin(): Plugin {
           req.on('aborted', () => controller.abort())
 
           try {
-            const items = parseSaveItems(JSON.parse((await readBody(req)) || '{}'))
-            const result = await saveTorrentsToDownloads(items, controller.signal)
+            const body: unknown = JSON.parse((await readBody(req)) || '{}')
+            const items = parseSaveItems(body)
+            const result = await saveTorrentsToDownloads(
+              items,
+              controller.signal,
+              parseConflictActions(body),
+            )
             sendJson(res, 200, result)
           } catch (cause) {
             if (controller.signal.aborted) {

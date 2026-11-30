@@ -54,6 +54,43 @@ export function downloadsDirectory() {
   return path.join(os.homedir(), 'Downloads')
 }
 
+/**
+ * 다운로드 폴더에 같은 이름의 파일이 이미 있는지 미리 확인합니다.
+ */
+export async function findExistingDownloads(items: TorrentSaveItem[]) {
+  const directory = downloadsDirectory()
+  const existing: { id: string; filename: string }[] = []
+  for (const item of items) {
+    const name = torrentFilename(item.title, item.id)
+    try {
+      await fs.access(path.join(directory, name))
+      existing.push({ id: item.id, filename: name })
+    } catch {
+      // 없으면 충돌 아님
+    }
+  }
+  return { directory, existing }
+}
+
+export type ConflictAction = 'rename' | 'skip'
+
+export function parseConflictActions(payload: unknown): Record<string, ConflictAction> {
+  if (!payload || typeof payload !== 'object' || !('conflicts' in payload)) {
+    return {}
+  }
+  const raw = (payload as { conflicts: unknown }).conflicts
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {}
+  }
+  const actions: Record<string, ConflictAction> = {}
+  for (const [id, action] of Object.entries(raw as Record<string, unknown>)) {
+    if (action === 'rename' || action === 'skip') {
+      actions[id] = action
+    }
+  }
+  return actions
+}
+
 async function uniqueFilename(
   directory: string,
   filename: string,
@@ -127,6 +164,7 @@ export function parseSaveItems(payload: unknown): TorrentSaveItem[] {
 export async function saveTorrentsToDownloads(
   items: TorrentSaveItem[],
   signal?: AbortSignal,
+  conflictActions: Record<string, ConflictAction> = {},
 ) {
   const directory = downloadsDirectory()
   await fs.mkdir(directory, { recursive: true })
@@ -134,12 +172,17 @@ export async function saveTorrentsToDownloads(
   const files: string[] = []
   const savedIds: string[] = []
   let skipped = 0
+  let conflictSkipped = 0
 
   for (let index = 0; index < items.length; index += 1) {
     if (index > 0) {
       await sleep(SAVE_DELAY_MS, signal)
     }
     const item = items[index]
+    if (conflictActions[item.id] === 'skip') {
+      conflictSkipped += 1
+      continue
+    }
     try {
       const data = await fetchTorrentFile(item.id, signal)
       const name = await uniqueFilename(
@@ -158,18 +201,12 @@ export async function saveTorrentsToDownloads(
     }
   }
 
-  if (files.length === 0) {
-    throw new SearchError(
-      '선택한 항목에서 토렌트 파일을 받지 못했어요. 마그넷만 있는 글일 수 있어요.',
-      502,
-    )
-  }
-
   return {
     directory,
     files,
     savedIds,
     saved: files.length,
     skipped,
+    conflictSkipped,
   }
 }
