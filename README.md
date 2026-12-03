@@ -39,12 +39,29 @@ SQLite: `/home/slime/projects/nyaa/data/nyaa.sqlite`
 
 ## qBittorrent
 
-체크한 `.torrent`을 받은 뒤 넣을지 묻습니다.
+체크한 `.torrent`을 받은 뒤 넣을지 묻습니다. 창에서 **보낼 곳**을 고를 수 있고, 마지막으로 고른 곳은 브라우저에 기억됩니다. 대상이 하나뿐이면 선택창 대신 그 대상만 보여 줍니다.
 
-- **추가:** 이 컴퓨터 Web UI로 넣음. 기본 `http://127.0.0.1:8080`, `POST /api/v2/torrents/add`. 8081도 시도.
+- **추가:** 고른 qBittorrent Web UI로 넣음 (`POST /api/v2/torrents/add`). 이미 들어 있는 토렌트면 "이미 들어 있음"으로 알려 줍니다.
 - **나중에:** 파일은 두고 `pending_qbittorrent`에 남김. 상단 **미추가 파일 다운로드**에서 다시 넣을 수 있음.
+- **연결 확인:** 각 대상에 실제로 접속되는지 서버가 확인합니다 (버전 또는 실패 사유를 표시).
 
-대체 환경 변수: `QBITTORRENT_URL`, `QBITTORRENT_USER`, `QBITTORRENT_PASSWORD` (`QBITTORRENT_PASS`도 동일). 미설정 시 사용자 `admin`, 비밀번호 `adminadmin`.
+### 대상 목록 (환경 변수)
+
+`QBITTORRENT_HOSTS` 또는 `QBITTORRENT_URL`에 쉼표·줄바꿈으로 구분해 넣습니다. 서버를 다시 시작해야 적용됩니다.
+
+```bash
+# 이름=주소. 이름을 빼면 host:port 가 이름이 됩니다.
+QBITTORRENT_HOSTS="본컴=http://127.0.0.1:8080, 거실NAS=http://192.168.0.50:8080"
+
+# 둘 다 쓰면 QBITTORRENT_URL 이 첫 번째(기본 선택)가 됩니다.
+QBITTORRENT_URL=http://127.0.0.1:8080
+```
+
+- 계정: `QBITTORRENT_USER`, `QBITTORRENT_PASSWORD` (`QBITTORRENT_PASS`도 동일). 미설정 시 `admin` / `adminadmin`.
+- 호스트마다 계정이 다르면 주소에 넣습니다: `nas=http://아이디:비밀번호@192.168.0.50:8080`
+- 아무것도 없으면 로컬 `127.0.0.1:8080`, `127.0.0.1:8081` 두 개를 씁니다.
+
+다른 컴퓨터의 qBittorrent는 **Web UI**를 켜고 LAN 접속을 허용해야 하며(인증 우회는 원격에 적용되지 않으므로 비밀번호 필수), 포트(기본 8080)의 방화벽 인바운드를 열어야 합니다. qBittorrent 연결은 프록시 설정과 무관하게 직접 연결합니다.
 
 ## 저장된 검색어
 

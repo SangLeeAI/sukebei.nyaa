@@ -31,7 +31,11 @@ import {
   parsePendingInputs,
   upsertPendingTorrents,
 } from './server/pending-db.ts'
-import { addTorrentFilesToQbittorrent } from './server/qbittorrent.ts'
+import {
+  addTorrentFilesToQbittorrent,
+  listQbittorrentTargets,
+  probeQbittorrentTargets,
+} from './server/qbittorrent.ts'
 import { parseStashItems, removeStashedTorrentFiles, stashTorrentFiles } from './server/torrent-stash.ts'
 import { translateTexts } from './server/translate-ko.ts'
 
@@ -431,6 +435,63 @@ function localApiPlugin(): Plugin {
           return
         }
 
+        if (url.pathname === '/api/qbittorrent/targets') {
+          if (req.method !== 'GET') {
+            res.statusCode = 405
+            res.setHeader('Allow', 'GET')
+            res.end()
+            return
+          }
+          try {
+            sendJson(res, 200, {
+              targets: listQbittorrentTargets().map((target) => ({
+                id: target.id,
+                label: target.label,
+                origin: target.origin,
+              })),
+            })
+          } catch (cause) {
+            const message =
+              cause instanceof Error
+                ? cause.message
+                : 'qBittorrent 대상을 읽지 못했어요.'
+            sendJson(res, 500, { error: message })
+          }
+          return
+        }
+
+        if (url.pathname === '/api/qbittorrent/probe') {
+          if (req.method !== 'GET') {
+            res.statusCode = 405
+            res.setHeader('Allow', 'GET')
+            res.end()
+            return
+          }
+          const controller = new AbortController()
+          req.on('aborted', () => controller.abort())
+          try {
+            const targets = await probeQbittorrentTargets(controller.signal)
+            if (controller.signal.aborted) {
+              res.statusCode = 499
+              res.end()
+              return
+            }
+            sendJson(res, 200, { targets })
+          } catch (cause) {
+            if (controller.signal.aborted) {
+              res.statusCode = 499
+              res.end()
+              return
+            }
+            const message =
+              cause instanceof Error
+                ? cause.message
+                : 'qBittorrent 연결을 확인하지 못했어요.'
+            sendJson(res, 500, { error: message })
+          }
+          return
+        }
+
         if (url.pathname === '/api/qbittorrent/add') {
           if (req.method !== 'POST') {
             res.statusCode = 405
@@ -439,24 +500,41 @@ function localApiPlugin(): Plugin {
             return
           }
 
+          const controller = new AbortController()
+          req.on('aborted', () => controller.abort())
           try {
-            const ids = parsePendingIds(JSON.parse((await readBody(req)) || '{}'))
+            const body: unknown = JSON.parse((await readBody(req)) || '{}')
+            const ids = parsePendingIds(body)
             const rows = getPendingByIds(ids)
             if (rows.length === 0) {
               sendJson(res, 400, { error: '고른 미추가 항목이 없어요.' })
               return
             }
+            const targetRaw =
+              body && typeof body === 'object' && 'target' in body
+                ? (body as { target: unknown }).target
+                : ''
+            const targetId =
+              typeof targetRaw === 'string' ? targetRaw.trim() : ''
             const added = await addTorrentFilesToQbittorrent(
               rows.map((row) => row.filePath),
+              targetId || null,
+              controller.signal,
             )
             deletePendingByIds(rows.map((row) => row.id))
             sendJson(res, 200, {
               added: added.added,
               origin: added.origin,
+              target: added.target,
               items: listPendingTorrents(),
               count: countPendingTorrents(),
             })
           } catch (cause) {
+            if (controller.signal.aborted) {
+              res.statusCode = 499
+              res.end()
+              return
+            }
             const status = cause instanceof SearchError ? cause.status : 500
             const message =
               cause instanceof Error

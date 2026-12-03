@@ -1,6 +1,9 @@
+import { LoaderCircle, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import type { PendingTorrent } from '@/lib/pending'
+import { Select } from '@/components/ui/select'
+import type { PendingTorrent, ProbedTarget } from '@/lib/pending'
+import { cn } from '@/lib/utils'
 
 function queryKoOf(queryKoMap: Record<string, string>, raw: string) {
   const query = raw.trim().normalize('NFC')
@@ -8,11 +11,132 @@ function queryKoOf(queryKoMap: Record<string, string>, raw: string) {
   return translated && translated !== query ? translated : null
 }
 
+/**
+ * 어느 qBittorrent로 보낼지 고릅니다.
+ * - 대상이 하나뿐이면 선택창 없이 그 대상만 보여 줍니다.
+ * - 대상이 없으면(서버가 목록을 못 읽음) 추가를 막습니다.
+ */
+export function TargetSelect({
+  targets,
+  value,
+  onChange,
+  disabled,
+  probing,
+  probeError,
+  onProbe,
+}: {
+  targets: ProbedTarget[]
+  value: string
+  onChange: (id: string) => void
+  disabled?: boolean
+  probing?: boolean
+  probeError?: string | null
+  onProbe?: () => void
+}) {
+  if (targets.length === 0) {
+    return (
+      <p className="text-sm text-destructive" data-testid="qbit-target-none">
+        보낼 qBittorrent가 없어요. QBITTORRENT_HOSTS 환경 변수에 주소를 넣어
+        주세요.
+      </p>
+    )
+  }
+
+  const current = targets.find((target) => target.id === value) ?? targets[0]
+  const state = probeState(current)
+
+  return (
+    <div className="rounded-lg border bg-muted/40 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-muted-foreground">
+          보낼 곳
+        </span>
+        {onProbe ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={onProbe}
+            disabled={disabled || probing}
+            data-testid="qbit-target-probe"
+          >
+            {probing ? (
+              <LoaderCircle data-icon="inline-start" className="animate-spin" />
+            ) : (
+              <RefreshCw data-icon="inline-start" />
+            )}
+            {probing ? '확인 중…' : '연결 확인'}
+          </Button>
+        ) : null}
+      </div>
+      {targets.length === 1 ? (
+        <p
+          className="mt-1 truncate text-sm font-medium"
+          data-testid="qbit-target-single"
+        >
+          {current.label}
+          <span className="ml-1.5 font-normal text-muted-foreground">
+            {current.origin}
+          </span>
+        </p>
+      ) : (
+        <Select
+          aria-label="보낼 qBittorrent"
+          data-testid="qbit-target-select"
+          value={current.id}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.value)}
+          className="mt-1.5"
+        >
+          {targets.map((target) => (
+            <option key={target.id} value={target.id}>
+              {target.label}
+              {target.error ? ' (연결 안 됨)' : ''}
+            </option>
+          ))}
+        </Select>
+      )}
+      {state ? (
+        <p
+          className={cn(
+            'mt-1.5 break-all text-xs',
+            state.failed ? 'text-destructive' : 'text-emerald-600',
+          )}
+          data-testid="qbit-target-status"
+          data-state={state.failed ? 'failed' : 'ok'}
+        >
+          {state.text}
+        </p>
+      ) : null}
+      {probeError ? (
+        <p className="mt-1.5 text-xs text-destructive">{probeError}</p>
+      ) : null}
+    </div>
+  )
+}
+
+/** 아직 확인 전이면 null, 확인 결과가 있으면 상태 문구를 줍니다. */
+function probeState(target: ProbedTarget) {
+  if (target.error) {
+    return { text: target.error, failed: true }
+  }
+  if (target.version) {
+    return { text: `연결됨 · qBittorrent ${target.version}`, failed: false }
+  }
+  return null
+}
+
 export function QbitPromptDialog({
   open,
   count,
   busy,
   error,
+  targets,
+  targetId,
+  probing,
+  probeError,
+  onTargetChange,
+  onProbe,
   onAdd,
   onLater,
 }: {
@@ -20,6 +144,12 @@ export function QbitPromptDialog({
   count: number
   busy: boolean
   error: string | null
+  targets: ProbedTarget[]
+  targetId: string
+  probing?: boolean
+  probeError?: string | null
+  onTargetChange: (id: string) => void
+  onProbe?: () => void
   onAdd: () => void
   onLater: () => void
 }) {
@@ -42,9 +172,20 @@ export function QbitPromptDialog({
           qBittorrent에 추가할까요?
         </h2>
         <p className="mt-2 text-sm text-muted-foreground">
-          받은 토렌트 {count}개를 이 컴퓨터의 qBittorrent에 넣을까요? 나중에 하면
+          받은 토렌트 {count}개를 고른 qBittorrent에 넣을까요? 나중에 하면
           미추가 목록에 남겨 둡니다. 파일은 디스크에 그대로 있습니다.
         </p>
+        <div className="mt-3">
+          <TargetSelect
+            targets={targets}
+            value={targetId}
+            onChange={onTargetChange}
+            disabled={busy}
+            probing={probing}
+            probeError={probeError}
+            onProbe={onProbe}
+          />
+        </div>
         {error ? (
           <p role="alert" className="mt-3 text-sm text-destructive">
             {error}
@@ -64,8 +205,11 @@ export function QbitPromptDialog({
             type="button"
             data-testid="qbit-add-now"
             onClick={onAdd}
-            disabled={busy}
+            disabled={busy || targets.length === 0}
           >
+            {busy ? (
+              <LoaderCircle data-icon="inline-start" className="animate-spin" />
+            ) : null}
             추가
           </Button>
         </div>
@@ -81,10 +225,16 @@ export function PendingQbitDialog({
   selected,
   busy,
   error,
+  targets,
+  targetId,
+  probing,
+  probeError,
   onClose,
   onToggle,
   onSelectAll,
   onClear,
+  onTargetChange,
+  onProbe,
   onAdd,
   onDelete,
 }: {
@@ -94,10 +244,16 @@ export function PendingQbitDialog({
   selected: Set<number>
   busy: boolean
   error: string | null
+  targets: ProbedTarget[]
+  targetId: string
+  probing?: boolean
+  probeError?: string | null
   onClose: () => void
   onToggle: (id: number, checked: boolean) => void
   onSelectAll: () => void
   onClear: () => void
+  onTargetChange: (id: string) => void
+  onProbe?: () => void
   onAdd: () => void
   onDelete: () => void
 }) {
@@ -196,28 +352,42 @@ export function PendingQbitDialog({
           )}
         </ul>
         {error ? (
-          <p role="alert" className="px-4 pb-2 text-sm text-destructive">
+          <p role="alert" className="px-4 pt-3 text-sm text-destructive">
             {error}
           </p>
         ) : null}
-        <div className="flex flex-col-reverse gap-2 border-t p-4 sm:flex-row sm:justify-end">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={onClose}
+        <div className="border-t p-4">
+          <TargetSelect
+            targets={targets}
+            value={targetId}
+            onChange={onTargetChange}
             disabled={busy}
-          >
-            닫기
-          </Button>
-          <Button
-            type="button"
-            data-testid="pending-add"
-            onClick={onAdd}
-            disabled={selectedCount === 0 || busy}
-          >
-            qBittorrent에 추가
-            {selectedCount > 0 ? ` (${selectedCount})` : ''}
-          </Button>
+            probing={probing}
+            probeError={probeError}
+            onProbe={onProbe}
+          />
+          <div className="mt-3 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={onClose}
+              disabled={busy}
+            >
+              닫기
+            </Button>
+            <Button
+              type="button"
+              data-testid="pending-add"
+              onClick={onAdd}
+              disabled={selectedCount === 0 || busy || targets.length === 0}
+            >
+              {busy ? (
+                <LoaderCircle data-icon="inline-start" className="animate-spin" />
+              ) : null}
+              qBittorrent에 추가
+              {selectedCount > 0 ? ` (${selectedCount})` : ''}
+            </Button>
+          </div>
         </div>
       </div>
     </div>

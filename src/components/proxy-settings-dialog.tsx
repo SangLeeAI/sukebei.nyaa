@@ -99,7 +99,7 @@ export function ProxySettingsDialog({
         </h2>
         <p className="mt-2 text-sm text-muted-foreground">
           검색·번역·토렌트 받기처럼 인터넷으로 나가는 요청에 적용됩니다.
-          qBittorrent 연결은 로컬이라 그대로입니다.
+          qBittorrent 연결은 대상과 직접 연결하므로 프록시를 타지 않습니다.
         </p>
 
         {loading ? (

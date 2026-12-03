@@ -35,9 +35,12 @@ import {
   addPendingToQbittorrent,
   deletePendingTorrents,
   fetchPendingTorrents,
+  fetchQbittorrentTargets,
+  probeQbittorrentTargets,
   savePendingTorrents,
   stashDownloadedTorrents,
   type PendingTorrent,
+  type ProbedTarget,
 } from '@/lib/pending'
 import { searchListings, type Listing, type SearchResponse } from '@/lib/search'
 import {
@@ -147,6 +150,16 @@ export default function App() {
   const [promptIds, setPromptIds] = useState<number[]>([])
   const [qbitBusy, setQbitBusy] = useState(false)
   const [qbitError, setQbitError] = useState<string | null>(null)
+  const [qbitTargets, setQbitTargets] = useState<ProbedTarget[]>([])
+  const [qbitTargetId, setQbitTargetId] = useState(() => {
+    try {
+      return window.localStorage.getItem('nyaa.qbitTarget') ?? ''
+    } catch {
+      return ''
+    }
+  })
+  const [qbitProbing, setQbitProbing] = useState(false)
+  const [qbitProbeError, setQbitProbeError] = useState<string | null>(null)
   const [proxyOpen, setProxyOpen] = useState(false)
   const [savedOpen, setSavedOpen] = useState(false)
   const [savedQueries, setSavedQueries] = useState<LastDownloadRecord[]>([])
@@ -458,16 +471,19 @@ export default function App() {
     if (ids.length === 0 || qbitBusy) {
       return false
     }
+    const target = qbitTargets.find((entry) => entry.id === qbitTargetId)
     setQbitBusy(true)
     setQbitError(null)
     try {
-      const result = await addPendingToQbittorrent(ids)
+      const result = await addPendingToQbittorrent(ids, target?.id ?? null)
       setPendingItems(result.items)
       setPendingSelected((current) => {
         const remaining = new Set(result.items.map((item) => item.id))
         return new Set([...current].filter((id) => remaining.has(id)))
       })
-      setDownloadNote(`qBittorrent에 토렌트 ${result.added}개를 추가했어요.`)
+      setDownloadNote(
+        `${result.target?.label ?? 'qBittorrent'}에 토렌트 ${result.added}개를 추가했어요.`,
+      )
       return true
     } catch (cause) {
       setQbitError(
@@ -728,6 +744,79 @@ export default function App() {
         setPendingItems([])
       })
   }, [])
+
+  // 보낼 qBittorrent 목록(환경 변수에서 옴). 실패해도 앱은 그대로 쓸 수 있습니다.
+  const loadQbitTargets = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const targets = await fetchQbittorrentTargets(signal)
+      if (signal?.aborted) {
+        return
+      }
+      setQbitTargets((current) => {
+        // 이미 확인된 연결 상태는 주소가 같은 대상에 한해 유지합니다.
+        const probed = new Map(
+          current.map((row) => [`${row.id}|${row.origin}`, row]),
+        )
+        return targets.map((target) => ({
+          ...(probed.get(`${target.id}|${target.origin}`) ?? {
+            version: '',
+            error: '',
+          }),
+          ...target,
+        }))
+      })
+    } catch {
+      if (signal?.aborted) {
+        return
+      }
+      // 목록을 못 읽으면 빈 목록이고, 대화상자에서 안내합니다.
+      setQbitTargets([])
+    }
+  }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadQbitTargets(controller.signal)
+    return () => controller.abort()
+  }, [loadQbitTargets])
+
+  // 마지막으로 고른 대상을 기억합니다.
+  useEffect(() => {
+    try {
+      if (qbitTargetId) {
+        window.localStorage.setItem('nyaa.qbitTarget', qbitTargetId)
+      } else {
+        window.localStorage.removeItem('nyaa.qbitTarget')
+      }
+    } catch {
+      // 저장소를 쓸 수 없어도 동작에는 영향이 없습니다.
+    }
+  }, [qbitTargetId])
+
+  async function probeQbitTargets() {
+    if (qbitProbing) {
+      return
+    }
+    setQbitProbing(true)
+    setQbitProbeError(null)
+    const controller = new AbortController()
+    try {
+      const probed = await probeQbittorrentTargets(controller.signal)
+      if (controller.signal.aborted) {
+        return
+      }
+      setQbitTargets(probed)
+    } catch (cause) {
+      if (controller.signal.aborted) {
+        return
+      }
+      setQbitProbeError(
+        cause instanceof Error ? cause.message : '연결을 확인하지 못했어요.',
+      )
+    } finally {
+      setQbitProbing(false)
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -1209,6 +1298,15 @@ export default function App() {
         count={promptIds.length}
         busy={qbitBusy}
         error={qbitError}
+        targets={qbitTargets}
+        targetId={qbitTargetId}
+        probing={qbitProbing}
+        probeError={qbitProbeError}
+        onTargetChange={(id) => {
+          setQbitTargetId(id)
+          setQbitError(null)
+        }}
+        onProbe={() => void probeQbitTargets()}
         onLater={() => {
           setQbitPromptOpen(false)
           setQbitError(null)
@@ -1231,6 +1329,10 @@ export default function App() {
         selected={pendingSelected}
         busy={qbitBusy}
         error={qbitError}
+        targets={qbitTargets}
+        targetId={qbitTargetId}
+        probing={qbitProbing}
+        probeError={qbitProbeError}
         onClose={() => {
           setPendingOpen(false)
           setQbitError(null)
@@ -1250,6 +1352,11 @@ export default function App() {
           setPendingSelected(new Set(pendingItems.map((item) => item.id)))
         }
         onClear={() => setPendingSelected(new Set())}
+        onTargetChange={(id) => {
+          setQbitTargetId(id)
+          setQbitError(null)
+        }}
+        onProbe={() => void probeQbitTargets()}
         onAdd={() => {
           void addIdsToQbittorrent([...pendingSelected]).then((ok) => {
             if (ok) {
