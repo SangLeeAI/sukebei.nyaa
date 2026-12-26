@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
@@ -11,6 +12,12 @@ import {
   parseTorrentId,
 } from './server/sukebei-torrent.ts'
 import { parseSaveItems, saveTorrentsToDownloads, findExistingDownloads, parseConflictActions } from './server/save-torrents.ts'
+import {
+  browseDirectories,
+  clearDownloadDir,
+  getDownloadDirConfig,
+  setDownloadDir,
+} from './server/download-dir.ts'
 import { getProxyConfig, setProxyConfig } from './server/outbound.ts'
 import {
   deleteLastDownload,
@@ -33,11 +40,19 @@ import {
 } from './server/pending-db.ts'
 import {
   addTorrentFilesToQbittorrent,
-  listQbittorrentTargets,
+  forgetQbittorrentSession,
   probeQbittorrentTargets,
 } from './server/qbittorrent.ts'
+import {
+  addQbittorrentTarget,
+  listPublicTargets,
+  removeQbittorrentTarget,
+  updateQbittorrentTarget,
+} from './server/qbittorrent-targets.ts'
 import { parseStashItems, removeStashedTorrentFiles, stashTorrentFiles } from './server/torrent-stash.ts'
 import { translateTexts } from './server/translate-ko.ts'
+import { findCover, lookupCachedCover } from './server/cover.ts'
+import { isProductCode } from './server/product-code.ts'
 
 function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.statusCode = status
@@ -46,17 +61,39 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload))
 }
 
+/**
+ * 요청 본문을 JSON으로 읽습니다. 못 읽는 본문은 사용자 실수이므로
+ * 내부 파서 메시지를 드러내지 않고 400으로 거절합니다.
+ */
+async function readJsonBody(req: IncomingMessage) {
+  const raw = await readBody(req)
+  if (!raw.trim()) {
+    return {}
+  }
+  try {
+    return JSON.parse(raw) as unknown
+  } catch {
+    throw new SearchError('요청 본문이 올바른 JSON이 아니에요.', 400)
+  }
+}
+
 function sendFile(
   res: ServerResponse,
   body: Buffer,
   headers: Record<string, string>,
+  cacheControl = 'no-store',
 ) {
   res.statusCode = 200
   for (const [key, value] of Object.entries(headers)) {
     res.setHeader(key, value)
   }
-  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('Cache-Control', cacheControl)
   res.end(body)
+}
+
+function parseCoverCode(searchParams: URLSearchParams): string | null {
+  const code = (searchParams.get('code') ?? '').trim().toUpperCase()
+  return isProductCode(code) ? code : null
 }
 
 const TORRENT_PATH = /^\/api\/torrent\/([^/]+)$/
@@ -160,6 +197,78 @@ function localApiPlugin(): Plugin {
               cause instanceof Error
                 ? cause.message
                 : '토렌트 파일을 받지 못했어요.'
+            sendJson(res, status, { error: message })
+          }
+          return
+        }
+
+        if (url.pathname === '/api/download-dir/browse') {
+          if (req.method !== 'GET') {
+            res.statusCode = 405
+            res.setHeader('Allow', 'GET')
+            res.end()
+            return
+          }
+          try {
+            sendJson(res, 200, browseDirectories(url.searchParams.get('path')))
+          } catch (cause) {
+            const status = cause instanceof SearchError ? cause.status : 500
+            const message =
+              cause instanceof Error
+                ? cause.message
+                : '폴더 목록을 읽지 못했어요.'
+            sendJson(res, status, { error: message })
+          }
+          return
+        }
+
+        if (url.pathname === '/api/download-dir') {
+          if (req.method === 'GET') {
+            try {
+              sendJson(res, 200, { config: getDownloadDirConfig() })
+            } catch (cause) {
+              const message =
+                cause instanceof Error
+                  ? cause.message
+                  : '저장 폴더 설정을 읽지 못했어요.'
+              sendJson(res, 500, { error: message })
+            }
+            return
+          }
+
+          if (req.method === 'DELETE') {
+            try {
+              sendJson(res, 200, { config: clearDownloadDir() })
+            } catch (cause) {
+              const message =
+                cause instanceof Error
+                  ? cause.message
+                  : '저장 폴더 설정을 지우지 못했어요.'
+              sendJson(res, 500, { error: message })
+            }
+            return
+          }
+
+          if (req.method !== 'PUT' && req.method !== 'POST') {
+            res.statusCode = 405
+            res.setHeader('Allow', 'GET, PUT, POST, DELETE')
+            res.end()
+            return
+          }
+
+          try {
+            const parsed: unknown = JSON.parse((await readBody(req)) || '{}')
+            const directory =
+              parsed && typeof parsed === 'object' && 'directory' in parsed
+                ? (parsed as { directory: unknown }).directory
+                : undefined
+            sendJson(res, 200, { config: setDownloadDir(directory) })
+          } catch (cause) {
+            const status = cause instanceof SearchError ? cause.status : 500
+            const message =
+              cause instanceof Error
+                ? cause.message
+                : '저장 폴더를 저장하지 못했어요.'
             sendJson(res, status, { error: message })
           }
           return
@@ -436,26 +545,106 @@ function localApiPlugin(): Plugin {
         }
 
         if (url.pathname === '/api/qbittorrent/targets') {
-          if (req.method !== 'GET') {
-            res.statusCode = 405
-            res.setHeader('Allow', 'GET')
-            res.end()
+          if (req.method === 'GET') {
+            try {
+              sendJson(res, 200, { targets: listPublicTargets() })
+            } catch (cause) {
+              const message =
+                cause instanceof Error
+                  ? cause.message
+                  : 'qBittorrent 대상을 읽지 못했어요.'
+              sendJson(res, 500, { error: message })
+            }
             return
           }
+
+          if (req.method === 'POST') {
+            // 화면에서 보낼 곳을 직접 추가합니다. 비밀번호는 응답에 넣지 않습니다.
+            const controller = new AbortController()
+            req.on('aborted', () => controller.abort())
+            try {
+              const added = addQbittorrentTarget(
+                await readJsonBody(req),
+              )
+              sendJson(res, 200, {
+                added: {
+                  id: added.id,
+                  label: added.label,
+                  origin: added.origin,
+                  source: added.source,
+                },
+                targets: listPublicTargets(),
+              })
+            } catch (cause) {
+              const status = cause instanceof SearchError ? cause.status : 500
+              const message =
+                cause instanceof Error
+                  ? cause.message
+                  : 'qBittorrent 대상을 추가하지 못했어요.'
+              sendJson(res, status, { error: message })
+            }
+            return
+          }
+
+          res.statusCode = 405
+          res.setHeader('Allow', 'GET, POST')
+          res.end()
+          return
+        }
+
+        // `/api/qbittorrent/targets/<id>` — 수동으로 추가한 대상을 고치거나 지웁니다.
+        if (url.pathname.startsWith('/api/qbittorrent/targets/')) {
           try {
-            sendJson(res, 200, {
-              targets: listQbittorrentTargets().map((target) => ({
-                id: target.id,
-                label: target.label,
-                origin: target.origin,
-              })),
-            })
+            const targetId = decodeURIComponent(
+              url.pathname.slice('/api/qbittorrent/targets/'.length),
+            )
+            const body: unknown =
+              req.method === 'PUT' ? await readJsonBody(req) : {}
+
+            if (req.method === 'PUT') {
+              const { previousOrigin, ...updated } =
+                updateQbittorrentTarget(targetId, body)
+              // 계정이 바뀌었을 수 있으니 로그인 세션을 버립니다. 주소가 바뀌면 옛 주소도 버립니다.
+              forgetQbittorrentSession(updated.origin)
+              if (previousOrigin !== updated.origin) {
+                forgetQbittorrentSession(previousOrigin)
+              }
+              sendJson(res, 200, {
+                updated: {
+                  id: updated.id,
+                  label: updated.label,
+                  origin: updated.origin,
+                  source: updated.source,
+                },
+                targets: listPublicTargets(),
+              })
+              return
+            }
+
+            if (req.method === 'DELETE') {
+              const { removedOrigin, targets } =
+                removeQbittorrentTarget(targetId)
+              // 지운 대상의 로그인 세션도 버립니다.
+              forgetQbittorrentSession(removedOrigin)
+              sendJson(res, 200, { targets })
+              return
+            }
+
+            res.statusCode = 405
+            res.setHeader('Allow', 'PUT, DELETE')
+            res.end()
           } catch (cause) {
+            // 잘못된 퍼센트 인코딩(%ZZ 등)은 사용자 쪽 문제이므로 400으로 돌려줍니다.
+            if (cause instanceof URIError) {
+              sendJson(res, 400, { error: '대상 id가 올바르지 않아요.' })
+              return
+            }
+            const status = cause instanceof SearchError ? cause.status : 500
             const message =
               cause instanceof Error
                 ? cause.message
-                : 'qBittorrent 대상을 읽지 못했어요.'
-            sendJson(res, 500, { error: message })
+                : 'qBittorrent 대상을 고치지 못했어요.'
+            sendJson(res, status, { error: message })
           }
           return
         }
@@ -549,6 +738,101 @@ function localApiPlugin(): Plugin {
           return
         }
 
+        if (url.pathname === '/api/cover/file') {
+          if (req.method !== 'GET') {
+            res.statusCode = 405
+            res.setHeader('Allow', 'GET')
+            res.end()
+            return
+          }
+
+          const code = parseCoverCode(url.searchParams)
+          if (!code) {
+            sendJson(res, 400, { error: '품번이 올바르지 않아요.' })
+            return
+          }
+
+          const cached = lookupCachedCover(code)
+          if (!cached || cached.status !== 'found') {
+            sendJson(res, 404, { error: '캐시된 표지가 없어요.' })
+            return
+          }
+
+          try {
+            const body = readFileSync(cached.file)
+            sendFile(
+              res,
+              body,
+              {
+                'Content-Type': 'image/jpeg',
+                'Content-Length': String(body.byteLength),
+              },
+              'public, max-age=86400',
+            )
+          } catch (cause) {
+            const message =
+              cause instanceof Error
+                ? cause.message
+                : '표지 파일을 읽지 못했어요.'
+            sendJson(res, 500, { error: message })
+          }
+          return
+        }
+
+        if (url.pathname === '/api/cover') {
+          if (req.method !== 'GET') {
+            res.statusCode = 405
+            res.setHeader('Allow', 'GET')
+            res.end()
+            return
+          }
+
+          const code = parseCoverCode(url.searchParams)
+          if (!code) {
+            sendJson(res, 400, { error: '품번이 올바르지 않아요.' })
+            return
+          }
+
+          const controller = new AbortController()
+          req.on('aborted', () => controller.abort())
+
+          try {
+            const result = await findCover(code, controller.signal)
+            if (controller.signal.aborted) {
+              res.statusCode = 499
+              res.end()
+              return
+            }
+            if (result.status === 'found') {
+              sendJson(res, 200, {
+                status: 'found',
+                url: `/api/cover/file?code=${encodeURIComponent(code)}`,
+              })
+              return
+            }
+            if (result.status === 'unavailable') {
+              sendJson(res, 200, {
+                status: 'unavailable',
+                reason: result.reason,
+              })
+              return
+            }
+            sendJson(res, 200, { status: result.status })
+          } catch (cause) {
+            if (controller.signal.aborted) {
+              res.statusCode = 499
+              res.end()
+              return
+            }
+            const message =
+              cause instanceof Error
+                ? cause.message
+                : '표지를 찾지 못했어요.'
+            sendJson(res, 500, { error: message })
+          }
+          return
+        }
+
         if (url.pathname === '/api/proxy') {
           if (req.method === 'GET') {
             try {
@@ -632,6 +916,15 @@ function localApiPlugin(): Plugin {
   }
 }
 
+/**
+ * 개발 서버가 듣는 주소.
+ * - NYAA_HOST 미설정(기본): 127.0.0.1 — 이 컴퓨터에서만 접속
+ * - NYAA_HOST=0.0.0.0       : 같은 네트워크의 다른 기기에서도 접속
+ * - NYAA_HOST=192.168.2.250 : 그 주소에서만 접속
+ * 빈 값이 아닌 다른 값은 Vite가 그대로 씁니다. 빈 문자열은 기본값으로 돌아갑니다.
+ */
+const serverHost = process.env.NYAA_HOST?.trim() || '127.0.0.1'
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), localApiPlugin()],
   resolve: {
@@ -640,7 +933,7 @@ export default defineConfig({
     },
   },
   server: {
-    host: '127.0.0.1',
+    host: serverHost,
     port: 48621,
     strictPort: true,
     open: true,

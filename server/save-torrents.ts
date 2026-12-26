@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
+import { downloadsDirectory } from './download-dir.ts'
 import { SearchError } from './sukebei-search.ts'
 import { fetchTorrentFile, parseTorrentId } from './sukebei-torrent.ts'
 
@@ -44,14 +44,6 @@ function sanitizeFilenamePart(title: string) {
 export function torrentFilename(title: string, id: string) {
   const base = `${sanitizeFilenamePart(title) || id}.torrent`
   return path.basename(base)
-}
-
-export function downloadsDirectory() {
-  const override = process.env.NYAA_TORRENT_DIR?.trim()
-  if (override) {
-    return path.resolve(override)
-  }
-  return path.join(os.homedir(), 'Downloads')
 }
 
 /**
@@ -171,6 +163,8 @@ export async function saveTorrentsToDownloads(
   const used = new Set<string>()
   const files: string[] = []
   const savedIds: string[] = []
+  // 받은 내용을 돌려줘서, 뒤이어 qBittorrent용으로 보관할 때 sukebei에서 다시 받지 않게 합니다.
+  const torrentBase64ById: Record<string, string> = {}
   let skipped = 0
   let conflictSkipped = 0
 
@@ -193,6 +187,7 @@ export async function saveTorrentsToDownloads(
       await fs.writeFile(path.join(directory, name), data)
       files.push(name)
       savedIds.push(item.id)
+      torrentBase64ById[item.id] = Buffer.from(data).toString('base64')
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === 'AbortError') {
         throw cause
@@ -205,6 +200,7 @@ export async function saveTorrentsToDownloads(
     directory,
     files,
     savedIds,
+    torrentBase64ById,
     saved: files.length,
     skipped,
     conflictSkipped,

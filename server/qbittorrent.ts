@@ -1,116 +1,26 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { SearchError } from './sukebei-search.ts'
+import {
+  findTarget,
+  listQbittorrentTargets,
+  publicTarget,
+  type QbitTarget,
+} from './qbittorrent-targets.ts'
 
 type QbitSession = {
   origin: string
   sid: string
 }
 
-type QbitTarget = {
-  /** 클라이언트가 대상을 고를 때 쓰는 고유한 이름 */
-  id: string
-  /** 화면에 보이는 이름 */
-  label: string
-  origin: string
-  username: string
-  password: string
-}
-
-const DEFAULT_LOCAL = ['http://127.0.0.1:8080', 'http://127.0.0.1:8081']
 const TIMEOUT_MS = 15_000
 
+/** origin → 로그인 세션. 대상을 지우거나 고치면 버려야 합니다. */
 const sessions = new Map<string, QbitSession>()
 
-function defaultUser() {
-  return process.env.QBITTORRENT_USER?.trim() || 'admin'
-}
-
-function defaultPassword() {
-  return (
-    process.env.QBITTORRENT_PASSWORD ??
-    process.env.QBITTORRENT_PASS ??
-    'adminadmin'
-  )
-}
-
-/**
- * QBITTORRENT_HOSTS 또는 QBITTORRENT_URL에 든 주소로 대상 목록을 만듭니다.
- * - 쉼표·줄바꿈으로 구분: `host1=http://192.168.0.10:8080, host2=http://192.168.0.11:8080`
- * - `이름=` 을 빼면 호스트명이 이름이 됩니다.
- * - `http://user:pass@host:port` 로 그 호스트만의 계정을 쓸 수 있습니다.
- * - 아무것도 없으면 로컬 8080·8081을 씁니다.
- */
-export function listQbittorrentTargets(): QbitTarget[] {
-  // QBITTORRENT_URL을 먼저 둡니다. 기존 방식으로 쓰던 대상이 기본 선택이 되도록요.
-  const raw = [
-    process.env.QBITTORRENT_URL ?? '',
-    process.env.QBITTORRENT_HOSTS ?? '',
-  ]
-    .flatMap((value) => value.split(/[\n,]+/))
-    .map((value) => value.trim())
-    .filter(Boolean)
-
-  const targets: QbitTarget[] = []
-  const seenOrigins = new Set<string>()
-  const usedIds = new Set<string>()
-
-  const push = (label: string, parsed: URL) => {
-    if (seenOrigins.has(parsed.origin)) {
-      return
-    }
-    seenOrigins.add(parsed.origin)
-    const base = label || parsed.host || parsed.origin
-    let id = base
-    let index = 2
-    while (usedIds.has(id)) {
-      id = `${base} (${index})`
-      index += 1
-    }
-    usedIds.add(id)
-    const ownUser = decodeURIComponent(parsed.username)
-    const ownPassword = decodeURIComponent(parsed.password)
-    targets.push({
-      id,
-      label: base,
-      origin: parsed.origin,
-      username: ownUser || defaultUser(),
-      password: ownPassword || defaultPassword(),
-    })
-  }
-
-  for (const entry of raw) {
-    // `이름=http://...` 형식. 이름에는 공백이 있어도 되고 `=`는 안 됩니다. 이름이 비면 호스트가 이름이 됩니다.
-    const match = /^([^=]*?)\s*=\s*(https?:\/\/.+)$/i.exec(entry)
-    const labelPart = match ? match[1].trim() : ''
-    const urlPart = match ? match[2].trim() : entry
-    let parsed: URL
-    try {
-      parsed = new URL(urlPart)
-    } catch {
-      continue
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      continue
-    }
-    push(labelPart, parsed)
-  }
-
-  if (targets.length === 0) {
-    for (const origin of DEFAULT_LOCAL) {
-      push('', new URL(origin))
-    }
-  }
-  return targets
-}
-
-function findTarget(id: string | null | undefined) {
-  const targets = listQbittorrentTargets()
-  if (!id) {
-    return targets[0]
-  }
-  // id는 설정에 든 대상 이름이어야 하며, 없는 값이면 거절합니다.
-  return targets.find((target) => target.id === id) ?? null
+/** 대상을 고치거나 지운 뒤 호출합니다. 그 대상의 로그인 세션을 버립니다. */
+export function forgetQbittorrentSession(origin: string) {
+  sessions.delete(origin)
 }
 
 function takeSid(response: Response) {
@@ -369,10 +279,9 @@ export async function probeQbittorrentTargets(signal?: AbortSignal) {
       error =
         cause instanceof Error ? cause.message : '연결하지 못했어요.'
     }
+    // 비밀번호는 보내지 않습니다. 화면은 id·이름·주소와 어디서 왔는지만 봅니다.
     result.push({
-      id: target.id,
-      label: target.label,
-      origin: target.origin,
+      ...publicTarget(target),
       version,
       error,
     })

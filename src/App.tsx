@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
   Bookmark,
   CalendarPlus,
   Download,
+  FolderOpen,
   Globe,
   ListTodo,
   LoaderCircle,
@@ -15,9 +17,30 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
-import { PendingQbitDialog, QbitPromptDialog } from '@/components/qbit-dialogs'
+import {
+  PendingQbitDialog,
+  QbitPromptDialog,
+  QbitTargetDialog,
+} from '@/components/qbit-dialogs'
+import type { TargetFormValue } from '@/components/qbit-target-manager'
 import { ConflictDialog } from '@/components/conflict-dialog'
 import { ProxySettingsDialog } from '@/components/proxy-settings-dialog'
+import { DownloadDirDialog } from '@/components/download-dir-dialog'
+import { CoverDialog } from '@/components/cover-dialog'
+import { LazyList } from '@/components/lazy-list'
+import { PAGE_SIZE_OPTIONS, readPageSize, savePageSize } from '@/lib/page-size'
+import {
+  SORT_ORDER_OPTIONS,
+  readSortOrder,
+  saveSortOrder,
+  sortListings,
+  type SortOrder,
+} from '@/lib/sort-order'
+import { Select } from '@/components/ui/select'
+import { fetchDownloadDir, type DownloadDirConfig } from '@/lib/download-dir'
+import { copyText } from '@/lib/clipboard'
+import { fetchCover } from '@/lib/cover'
+import { extractProductCode } from '@/lib/product-code'
 import { SavedQueriesDialog } from '@/components/saved-queries-dialog'
 import { categoryLabel } from '@/lib/categories'
 import {
@@ -33,14 +56,18 @@ import {
 } from '@/lib/last-download'
 import {
   addPendingToQbittorrent,
+  addQbittorrentTarget,
   deletePendingTorrents,
   fetchPendingTorrents,
   fetchQbittorrentTargets,
   probeQbittorrentTargets,
+  removeQbittorrentTarget,
   savePendingTorrents,
   stashDownloadedTorrents,
+  updateQbittorrentTarget,
   type PendingTorrent,
   type ProbedTarget,
+  type TargetDetails,
 } from '@/lib/pending'
 import { searchListings, type Listing, type SearchResponse } from '@/lib/search'
 import {
@@ -130,6 +157,10 @@ export default function App() {
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [downloading, setDownloading] = useState(false)
   const [downloadNote, setDownloadNote] = useState<string | null>(null)
+  const [coverOpen, setCoverOpen] = useState(false)
+  const [coverCode, setCoverCode] = useState('')
+  const [coverUrl, setCoverUrl] = useState<string | null>(null)
+  const [coverBusy, setCoverBusy] = useState(false)
   const [conflictOpen, setConflictOpen] = useState(false)
   const [conflictItems, setConflictItems] = useState<ConflictItem[]>([])
   const [conflictSelected, setConflictSelected] = useState<Set<string>>(
@@ -158,9 +189,15 @@ export default function App() {
       return ''
     }
   })
+  const [pageSize, setPageSize] = useState(readPageSize)
+  const [sortOrder, setSortOrder] = useState(readSortOrder)
   const [qbitProbing, setQbitProbing] = useState(false)
   const [qbitProbeError, setQbitProbeError] = useState<string | null>(null)
   const [proxyOpen, setProxyOpen] = useState(false)
+  const [downloadDirOpen, setDownloadDirOpen] = useState(false)
+  const [downloadDir, setDownloadDir] = useState<DownloadDirConfig | null>(
+    null,
+  )
   const [savedOpen, setSavedOpen] = useState(false)
   const [savedQueries, setSavedQueries] = useState<LastDownloadRecord[]>([])
   const [savedQueryCount, setSavedQueryCount] = useState(0)
@@ -185,8 +222,12 @@ export default function App() {
 
   const fetchedItems = result?.items ?? []
   const visibleItems = useMemo(
-    () => fetchedItems.filter((item) => item.seeders >= minSeeders),
-    [fetchedItems, minSeeders],
+    () =>
+      sortListings(
+        fetchedItems.filter((item) => item.seeders >= minSeeders),
+        sortOrder,
+      ),
+    [fetchedItems, minSeeders, sortOrder],
   )
   const hasFetchedItems = fetchedItems.length > 0
   const hasVisibleItems = visibleItems.length > 0
@@ -302,6 +343,43 @@ export default function App() {
     setDownloadNote(null)
   }
 
+  async function openCoverForCode(code: string) {
+    setCoverCode(code)
+    setCoverOpen(true)
+    setCoverBusy(true)
+    setCoverUrl(null)
+    try {
+      const result = await fetchCover(code)
+      if (result.status === 'found') {
+        setCoverUrl(result.url)
+        return
+      }
+      const copied = await copyText(code)
+      setCoverOpen(false)
+      if (result.status === 'missing') {
+        setDownloadNote(
+          `JavDB에 ${code} 표지가 없어요. ${copyNote(code, copied)}`,
+        )
+      } else if (result.reason === 'blocked') {
+        setDownloadNote(
+          `JavDB가 잠시 검색을 막고 있어 ${code} 표지를 가져올 수 없어요. 잠시 뒤 다시 눌러 주세요. ${copyNote(code, copied)}`,
+        )
+      } else {
+        setDownloadNote(
+          `지금은 ${code} 표지를 가져올 수 없어요. 잠시 뒤 다시 눌러 주세요. ${copyNote(code, copied)}`,
+        )
+      }
+    } catch (cause) {
+      setCoverOpen(false)
+      const copied = await copyText(code)
+      const message =
+        cause instanceof Error ? cause.message : '표지를 가져오지 못했어요.'
+      setDownloadNote(`${message} ${copyNote(code, copied)}`)
+    } finally {
+      setCoverBusy(false)
+    }
+  }
+
   async function downloadChecked() {
     if (selectedCount === 0 || downloading) {
       return
@@ -315,18 +393,30 @@ export default function App() {
     downloadAbortRef.current?.abort()
     const controller = new AbortController()
     downloadAbortRef.current = controller
+    // 저장 폴더를 직접 지정했으면 서버 컴퓨터의 그 폴더에 넣습니다. 기본값이면 기존 방식 그대로.
+    const saveToServer = downloadDir !== null && downloadDir.source !== 'default'
     setDownloading(true)
     setDownloadNote(
-      items.length === 1
-        ? '토렌트 파일을 받는 중…'
-        : '저장할 폴더를 고르면 토렌트 파일을 각각 넣습니다…',
+      saveToServer
+        ? items.length === 1
+          ? '서버 저장 폴더에 토렌트 파일을 받는 중…'
+          : '서버 저장 폴더에 토렌트 파일을 각각 넣는 중…'
+        : items.length === 1
+          ? '토렌트 파일을 받는 중…'
+          : '저장할 폴더를 고르면 토렌트 파일을 각각 넣습니다…',
     )
 
     try {
       const outcome = await downloadSelectedTorrents(items, {
         signal: controller.signal,
+        saveToServer,
+        serverDirectory: downloadDir?.directory,
         onProgress: (done, total) => {
-          setDownloadNote(`선택한 폴더에 저장하는 중… ${done}/${total}`)
+          setDownloadNote(
+            saveToServer
+              ? `서버 저장 폴더에 넣는 중… ${done}/${total}`
+              : `선택한 폴더에 저장하는 중… ${done}/${total}`,
+          )
         },
         onConflict: (conflicts) =>
           new Promise<ConflictDecisions>((resolve) => {
@@ -351,36 +441,34 @@ export default function App() {
         )
         return
       }
+      let doneNote: string
       if (outcome.skipped > 0) {
-        setDownloadNote(
-          `${outcome.saved}개 토렌트를 저장했어요. ${outcome.skipped}개는 파일이 없어 건너뛰었어요.${
-            conflictSkipped > 0 ? ` 이미 있는 ${conflictSkipped}개도 건너뛰었어요.` : ''
-          }${outcome.directory ? ` (${outcome.directory})` : ''}`,
-        )
+        doneNote = `${outcome.saved}개 토렌트를 저장했어요. ${outcome.skipped}개는 파일이 없어 건너뛰었어요.${
+          conflictSkipped > 0 ? ` 이미 있는 ${conflictSkipped}개도 건너뛰었어요.` : ''
+        }${outcome.directory ? ` (${outcome.directory})` : ''}`
       } else if (conflictSkipped > 0) {
-        setDownloadNote(
-          `토렌트 파일 ${outcome.saved}개를 저장했어요. 이미 있는 ${conflictSkipped}개는 건너뛰었어요.${
-            outcome.directory ? ` (${outcome.directory})` : ''
-          }`,
-        )
+        doneNote = `토렌트 파일 ${outcome.saved}개를 저장했어요. 이미 있는 ${conflictSkipped}개는 건너뛰었어요.${
+          outcome.directory ? ` (${outcome.directory})` : ''
+        }`
       } else if (outcome.method === 'downloads' && outcome.directory) {
-        setDownloadNote(
-          `토렌트 파일 ${outcome.saved}개를 ${outcome.directory}에 저장했어요.`,
-        )
+        doneNote = `토렌트 파일 ${outcome.saved}개를 서버 컴퓨터의 ${outcome.directory} 에 저장했어요.`
       } else if (outcome.method === 'folder') {
-        setDownloadNote(
-          `토렌트 파일 ${outcome.saved}개를 선택한 폴더에 저장했어요.`,
-        )
+        doneNote = `토렌트 파일 ${outcome.saved}개를 선택한 폴더에 저장했어요.`
       } else {
-        setDownloadNote(
+        doneNote =
           outcome.saved === 1
             ? '토렌트 파일 1개를 저장했어요.'
-            : `토렌트 파일 ${outcome.saved}개를 저장했어요.`,
-        )
+            : `토렌트 파일 ${outcome.saved}개를 저장했어요.`
       }
 
       const savedItems = outcome.savedItems ?? []
       const query = result?.query ?? draft.trim()
+      // 저장 뒤에도 기록·보관이 남아 있으니, 끝날 때까지 그렇다고 알려 둡니다.
+      setDownloadNote(
+        savedItems.length > 0 && query
+          ? `${doneNote} qBittorrent 목록에 정리하는 중…`
+          : doneNote,
+      )
       if (savedItems.length > 0 && query) {
         const newest = newestListing(savedItems)
         try {
@@ -435,6 +523,7 @@ export default function App() {
             })),
           )
           setPendingItems(pendingRows)
+          setDownloadNote(doneNote)
           const justIds = pendingRows
             .filter((row) =>
               savedItems.some((item) => item.id === row.itemId),
@@ -745,12 +834,27 @@ export default function App() {
       })
   }, [])
 
-  // 보낼 qBittorrent 목록(환경 변수에서 옴). 실패해도 앱은 그대로 쓸 수 있습니다.
+  // 서버 컴퓨터의 토렌트 저장 폴더. 직접 지정했으면(기본값 아니면) 확인 문구와 저장 경로에 씁니다.
+  useEffect(() => {
+    const controller = new AbortController()
+    void fetchDownloadDir(controller.signal)
+      .then((config) => {
+        if (!controller.signal.aborted) {
+          setDownloadDir(config)
+        }
+      })
+      .catch(() => {
+        // 읽지 못해도 기존 방식(이 기기의 폴더 선택)으로 동작합니다.
+      })
+    return () => controller.abort()
+  }, [])
+
+  // 보낼 qBittorrent 목록(환경 변수 + 화면에서 추가한 곳). 실패해도 앱은 그대로 쓸 수 있습니다.
   const loadQbitTargets = useCallback(async (signal?: AbortSignal) => {
     try {
       const targets = await fetchQbittorrentTargets(signal)
       if (signal?.aborted) {
-        return
+        return targets
       }
       setQbitTargets((current) => {
         // 이미 확인된 연결 상태는 주소가 같은 대상에 한해 유지합니다.
@@ -765,14 +869,91 @@ export default function App() {
           ...target,
         }))
       })
+      // 골라 두었던 대상이 목록에서 없어졌으면 선택을 풉니다.
+      setQbitTargetId((current) => {
+        if (current && !targets.some((target) => target.id === current)) {
+          return ''
+        }
+        return current
+      })
+      return targets
     } catch {
       if (signal?.aborted) {
-        return
+        return []
       }
       // 목록을 못 읽으면 빈 목록이고, 대화상자에서 안내합니다.
       setQbitTargets([])
+      return []
     }
   }, [])
+
+  // 보낼 곳을 직접 추가·수정·삭제하는 창.
+  const [qbitManageOpen, setQbitManageOpen] = useState(false)
+  const [qbitManageTargets, setQbitManageTargets] = useState<TargetDetails[]>([])
+  const [qbitManageBusy, setQbitManageBusy] = useState(false)
+  const [qbitManageError, setQbitManageError] = useState<string | null>(null)
+
+  /** 추가·수정·삭제 공통: 진행 중 표시를 맡습니다. 폼 안 오류는 폼이 직접 받도록 실패를 그대로 던집니다. */
+  async function withQbitManage(task: () => Promise<void>) {
+    setQbitManageBusy(true)
+    setQbitManageError(null)
+    try {
+      await task()
+    } catch (cause) {
+      setQbitManageError(
+        cause instanceof Error ? cause.message : '저장하지 못했어요.',
+      )
+      throw cause
+    } finally {
+      setQbitManageBusy(false)
+    }
+  }
+
+  async function openQbitManage() {
+    setQbitManageError(null)
+    setQbitManageOpen(true)
+    try {
+      const targets = await fetchQbittorrentTargets()
+      setQbitManageTargets(targets)
+    } catch (cause) {
+      setQbitManageError(
+        cause instanceof Error
+          ? cause.message
+          : '보낼 곳 목록을 읽지 못했어요.',
+      )
+    }
+  }
+
+  async function qbitManageAdd(value: TargetFormValue) {
+    const result = await addQbittorrentTarget(value)
+    setQbitManageTargets(result.targets)
+    await loadQbitTargets()
+    // 새로 추가한 곳을 바로 골라 두고, 실제로 연결되는지 확인합니다.
+    if (result.addedId) {
+      setQbitTargetId(result.addedId)
+      void probeQbitTargets()
+    }
+  }
+
+  async function qbitManageUpdate(id: string, value: TargetFormValue) {
+    const result = await updateQbittorrentTarget(id, value)
+    setQbitManageTargets(result.targets)
+    await loadQbitTargets()
+    // 주소나 계정이 바뀌었을 수 있으니 연결 상태를 다시 확인합니다.
+    void probeQbitTargets()
+  }
+
+  async function qbitManageRemove(id: string, label: string) {
+    const ok = window.confirm(
+      `"${label}" 을(를) 보낼 곳에서 지울까요?\n이미 qBittorrent에 들어 있는 토렌트는 그대로 있습니다.`,
+    )
+    if (!ok) {
+      return
+    }
+    const result = await removeQbittorrentTarget(id)
+    setQbitManageTargets(result.targets)
+    await loadQbitTargets()
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -980,6 +1161,20 @@ export default function App() {
               >
                 <Globe data-icon="inline-start" />
                 프록시 설정
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="open-download-dir"
+                title={
+                  downloadDir
+                    ? `서버 컴퓨터의 ${downloadDir.directory} 에 저장`
+                    : '서버 컴퓨터의 저장 폴더를 정합니다'
+                }
+                onClick={() => setDownloadDirOpen(true)}
+              >
+                <FolderOpen data-icon="inline-start" />
+                저장 폴더
               </Button>
             </div>
           </div>
@@ -1270,14 +1465,62 @@ export default function App() {
                 선택한 토렌트 받기
                 {selectedCount > 0 ? ` (${selectedCount})` : ''}
               </Button>
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                <ArrowUpDown className="size-4" />
+                정렬
+                <div className="w-28">
+                  <Select
+                    data-testid="sort-order"
+                    aria-label="정렬 순서"
+                    value={sortOrder}
+                    onChange={(event) => {
+                      const next = event.target.value as SortOrder
+                      setSortOrder(next)
+                      saveSortOrder(next)
+                    }}
+                  >
+                    {SORT_ORDER_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              </label>
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                페이지당
+                <div className="w-24">
+                  <Select
+                    data-testid="page-size"
+                    aria-label="페이지당 표시 개수"
+                    value={pageSize}
+                    onChange={(event) => {
+                      const next = Number(event.target.value)
+                      setPageSize(next)
+                      savePageSize(next)
+                    }}
+                  >
+                    {PAGE_SIZE_OPTIONS.map((size) => (
+                      <option key={size} value={size}>
+                        {size}개
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              </label>
               <p className="text-xs text-muted-foreground sm:ml-auto sm:max-w-md sm:text-right">
                 {downloadNote ??
                   '기본은 선택 안 됨. 여러 개를 받으면 폴더를 한 번만 고르고, 그 안에 .torrent을 각각 저장합니다.'}
               </p>
             </div>
 
-            <ul className="divide-y overflow-hidden rounded-xl border bg-card">
-              {visibleItems.map((item) => (
+            <LazyList
+              // 검색 결과·시드 기준·페이지 크기가 바뀌면 첫 묶음부터 다시 그립니다.
+              key={`${result.query}|${result.since}|${minSeeders}|${pageSize}|${sortOrder}`}
+              className="divide-y overflow-hidden rounded-xl border bg-card"
+              items={visibleItems}
+              pageSize={pageSize}
+              renderItem={(item) => (
                 <ResultRow
                   key={item.id}
                   item={item}
@@ -1287,9 +1530,10 @@ export default function App() {
                   }
                   checked={selected.has(item.id)}
                   onCheckedChange={(checked) => toggleSelected(item.id, checked)}
+                  onProductCodeClick={(code) => void openCoverForCode(code)}
                 />
-              ))}
-            </ul>
+              )}
+            />
           </section>
         ) : null}
       </div>
@@ -1307,6 +1551,7 @@ export default function App() {
           setQbitError(null)
         }}
         onProbe={() => void probeQbitTargets()}
+        onManage={() => void openQbitManage()}
         onLater={() => {
           setQbitPromptOpen(false)
           setQbitError(null)
@@ -1357,6 +1602,7 @@ export default function App() {
           setQbitError(null)
         }}
         onProbe={() => void probeQbitTargets()}
+        onManage={() => void openQbitManage()}
         onAdd={() => {
           void addIdsToQbittorrent([...pendingSelected]).then((ok) => {
             if (ok) {
@@ -1365,6 +1611,23 @@ export default function App() {
           })
         }}
         onDelete={() => void deletePendingSelection()}
+      />
+      <QbitTargetDialog
+        open={qbitManageOpen}
+        targets={qbitManageTargets}
+        busy={qbitManageBusy}
+        error={qbitManageError}
+        onClose={() => {
+          setQbitManageOpen(false)
+          setQbitManageError(null)
+        }}
+        onAdd={(value) => withQbitManage(() => qbitManageAdd(value))}
+        onUpdate={(id, value) =>
+          withQbitManage(() => qbitManageUpdate(id, value))
+        }
+        onRemove={(id, label) =>
+          withQbitManage(() => qbitManageRemove(id, label))
+        }
       />
       <SavedQueriesDialog
         open={savedOpen}
@@ -1383,6 +1646,18 @@ export default function App() {
         onToggleWorking={(record) => void handleToggleWorking(record)}
       />
       <ProxySettingsDialog open={proxyOpen} onClose={() => setProxyOpen(false)} />
+      <DownloadDirDialog
+        open={downloadDirOpen}
+        onClose={() => setDownloadDirOpen(false)}
+        onSaved={(next) => setDownloadDir(next)}
+      />
+      <CoverDialog
+        open={coverOpen}
+        code={coverCode}
+        imageUrl={coverUrl}
+        busy={coverBusy}
+        onClose={() => setCoverOpen(false)}
+      />
       <ConflictDialog
         open={conflictOpen}
         items={conflictItems}
@@ -1461,9 +1736,20 @@ function QueryNoteInput({
   )
 }
 
+/** 복사 결과에 맞는 안내 뒷부분. 복사에 실패했으면 성공했다고 쓰지 않습니다. */
+function copyNote(code: string, copied: boolean) {
+  return copied ? '품번을 복사했어요.' : `품번(${code})을 복사하지 못했어요.`
+}
+
 function copyMagnetToClipboard(item: Listing, button: HTMLButtonElement) {
   const magnetUrl = item.magnet
   if (!magnetUrl) {
+    return
+  }
+  // 비-보안 컨텍스트(http:// 로 LAN 접속)에서는 navigator.clipboard가 없거나
+  // 거부됩니다. 그 경우 사용자 제스처 안에서 바로 execCommand로 복사합니다.
+  if (!window.isSecureContext) {
+    fallbackCopyMagnet(magnetUrl, button)
     return
   }
   const write = navigator.clipboard?.writeText(magnetUrl)
@@ -1535,14 +1821,17 @@ function ResultRow({
   categoryKo,
   checked,
   onCheckedChange,
+  onProductCodeClick,
 }: {
   item: Listing
   titleKo: string
   categoryKo: string
   checked: boolean
   onCheckedChange: (checked: boolean) => void
+  onProductCodeClick: (code: string) => void
 }) {
   const showOriginal = titleKo !== item.title
+  const productCode = extractProductCode(item.title)
   return (
     <li className="flex flex-col gap-3 p-4 md:flex-row md:items-start">
       <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -1580,6 +1869,22 @@ function ResultRow({
             </p>
           ) : null}
           <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+            {productCode ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 font-mono text-xs text-foreground"
+                title={`${productCode} 타이틀 이미지 보기`}
+                data-testid={`product-code-${item.id}`}
+                onClick={(event) => {
+                  event.preventDefault()
+                  onProductCodeClick(productCode)
+                }}
+              >
+                {productCode}
+              </Button>
+            ) : null}
             <Badge variant="secondary" title={item.category}>
               {categoryKo}
             </Badge>

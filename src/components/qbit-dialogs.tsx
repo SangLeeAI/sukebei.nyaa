@@ -1,8 +1,9 @@
-import { LoaderCircle, RefreshCw } from 'lucide-react'
+import { ListPlus, LoaderCircle, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Select } from '@/components/ui/select'
-import type { PendingTorrent, ProbedTarget } from '@/lib/pending'
+import type { PendingTorrent, ProbedTarget, TargetDetails } from '@/lib/pending'
+import { TargetManager, type TargetFormValue } from '@/components/qbit-target-manager'
 import { cn } from '@/lib/utils'
 
 function queryKoOf(queryKoMap: Record<string, string>, raw: string) {
@@ -24,6 +25,7 @@ export function TargetSelect({
   probing,
   probeError,
   onProbe,
+  onManage,
 }: {
   targets: ProbedTarget[]
   value: string
@@ -32,13 +34,29 @@ export function TargetSelect({
   probing?: boolean
   probeError?: string | null
   onProbe?: () => void
+  /** "직접 추가·관리" 버튼. 누르면 보낼 곳을 편집하는 창을 엽니다. */
+  onManage?: () => void
 }) {
   if (targets.length === 0) {
     return (
-      <p className="text-sm text-destructive" data-testid="qbit-target-none">
-        보낼 qBittorrent가 없어요. QBITTORRENT_HOSTS 환경 변수에 주소를 넣어
-        주세요.
-      </p>
+      <div className="rounded-lg border bg-muted/40 p-3">
+        <p className="text-sm text-destructive" data-testid="qbit-target-none">
+          보낼 qBittorrent가 없어요.
+        </p>
+        {onManage ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="mt-2 w-full"
+            onClick={onManage}
+            data-testid="qbit-target-manage"
+          >
+            <ListPlus data-icon="inline-start" />
+            직접 추가
+          </Button>
+        ) : null}
+      </div>
     )
   }
 
@@ -51,23 +69,38 @@ export function TargetSelect({
         <span className="text-xs font-medium text-muted-foreground">
           보낼 곳
         </span>
-        {onProbe ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={onProbe}
-            disabled={disabled || probing}
-            data-testid="qbit-target-probe"
-          >
-            {probing ? (
-              <LoaderCircle data-icon="inline-start" className="animate-spin" />
-            ) : (
-              <RefreshCw data-icon="inline-start" />
-            )}
-            {probing ? '확인 중…' : '연결 확인'}
-          </Button>
-        ) : null}
+        <div className="flex items-center gap-1">
+          {onManage ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onManage}
+              disabled={disabled}
+              data-testid="qbit-target-manage"
+            >
+              <ListPlus data-icon="inline-start" />
+              직접 추가
+            </Button>
+          ) : null}
+          {onProbe ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onProbe}
+              disabled={disabled || probing}
+              data-testid="qbit-target-probe"
+            >
+              {probing ? (
+                <LoaderCircle data-icon="inline-start" className="animate-spin" />
+              ) : (
+                <RefreshCw data-icon="inline-start" />
+              )}
+              {probing ? '확인 중…' : '연결 확인'}
+            </Button>
+          ) : null}
+        </div>
       </div>
       {targets.length === 1 ? (
         <p
@@ -126,6 +159,73 @@ function probeState(target: ProbedTarget) {
   return null
 }
 
+/**
+ * 보낼 곳을 직접 추가·수정·삭제하는 창.
+ * 실제 저장은 부모가 하고, 결과 목록을 다시 받아 보여 줍니다.
+ */
+export function QbitTargetDialog({
+  open,
+  targets,
+  busy,
+  error,
+  onClose,
+  onAdd,
+  onUpdate,
+  onRemove,
+}: {
+  open: boolean
+  targets: TargetDetails[]
+  busy: boolean
+  error: string | null
+  onClose: () => void
+  onAdd: (value: TargetFormValue) => Promise<void>
+  onUpdate: (id: string, value: TargetFormValue) => Promise<void>
+  onRemove: (id: string, label: string) => Promise<void>
+}) {
+  if (!open) {
+    return null
+  }
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/40 p-4 sm:items-center"
+      role="presentation"
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="qbit-targets-title"
+        data-testid="qbit-target-dialog"
+        className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-xl border bg-card shadow-lg"
+      >
+        <div className="border-b p-4">
+          <h2 id="qbit-targets-title" className="font-heading text-lg">
+            보낼 곳
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            토렌트를 보낼 qBittorrent Web UI를 직접 추가하거나 고칩니다.
+            환경 변수로 넣은 곳은 여기서 고칠 수 없어요.
+          </p>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          <TargetManager
+            targets={targets}
+            busy={busy}
+            error={error}
+            onAdd={onAdd}
+            onUpdate={onUpdate}
+            onRemove={onRemove}
+          />
+        </div>
+        <div className="flex justify-end border-t p-4">
+          <Button type="button" variant="outline" onClick={onClose} disabled={busy}>
+            닫기
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function QbitPromptDialog({
   open,
   count,
@@ -137,6 +237,7 @@ export function QbitPromptDialog({
   probeError,
   onTargetChange,
   onProbe,
+  onManage,
   onAdd,
   onLater,
 }: {
@@ -150,6 +251,7 @@ export function QbitPromptDialog({
   probeError?: string | null
   onTargetChange: (id: string) => void
   onProbe?: () => void
+  onManage?: () => void
   onAdd: () => void
   onLater: () => void
 }) {
@@ -184,6 +286,7 @@ export function QbitPromptDialog({
             probing={probing}
             probeError={probeError}
             onProbe={onProbe}
+            onManage={onManage}
           />
         </div>
         {error ? (
@@ -235,6 +338,7 @@ export function PendingQbitDialog({
   onClear,
   onTargetChange,
   onProbe,
+  onManage,
   onAdd,
   onDelete,
 }: {
@@ -254,6 +358,7 @@ export function PendingQbitDialog({
   onClear: () => void
   onTargetChange: (id: string) => void
   onProbe?: () => void
+  onManage?: () => void
   onAdd: () => void
   onDelete: () => void
 }) {
@@ -365,6 +470,7 @@ export function PendingQbitDialog({
             probing={probing}
             probeError={probeError}
             onProbe={onProbe}
+            onManage={onManage}
           />
           <div className="mt-3 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <Button

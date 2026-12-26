@@ -126,6 +126,8 @@ export type QbitTarget = {
   id: string
   label: string
   origin: string
+  /** env: 환경 변수에서 온 대상(화면에서 고치거나 지울 수 없음). manual: 화면에서 추가한 대상. */
+  source?: 'env' | 'manual'
 }
 
 export type ProbedTarget = QbitTarget & {
@@ -134,32 +136,114 @@ export type ProbedTarget = QbitTarget & {
   error: string
 }
 
-export async function fetchQbittorrentTargets(signal?: AbortSignal) {
-  const response = await fetch('/api/qbittorrent/targets', { signal })
-  const payload: unknown = await response.json().catch(() => null)
-  if (!response.ok) {
-    throw new Error(await readError(response))
-  }
+/** 비밀번호는 서버가 브라우저로 보내지 않습니다. 있는지만 알립니다. */
+export type TargetDetails = QbitTarget & {
+  username: string
+  hasPassword: boolean
+}
+
+function asTargetList(payload: unknown): TargetDetails[] {
   const raw =
     payload && typeof payload === 'object' && 'targets' in payload
       ? (payload as { targets: unknown }).targets
       : []
   return (Array.isArray(raw) ? raw : []).filter(
-    (row): row is QbitTarget =>
+    (row): row is TargetDetails =>
       Boolean(row) &&
       typeof row === 'object' &&
-      typeof (row as QbitTarget).id === 'string' &&
-      typeof (row as QbitTarget).origin === 'string',
+      typeof (row as TargetDetails).id === 'string' &&
+      typeof (row as TargetDetails).origin === 'string',
   )
+}
+
+/** 응답 본문을 한 번만 읽고, 실패면 서버가 보낸 error 메시지로 바꿉니다. */
+async function readJsonOrThrow(response: Response, fallback: string) {
+  const payload: unknown = await response.json().catch(() => null)
+  if (!response.ok) {
+    const detail =
+      payload &&
+      typeof payload === 'object' &&
+      'error' in payload &&
+      typeof (payload as { error: unknown }).error === 'string'
+        ? (payload as { error: string }).error
+        : ''
+    throw new Error(detail || `${fallback} (${response.status})`)
+  }
+  return payload
+}
+
+/** 화면에서 보낼 곳을 직접 추가합니다. 비밀번호는 서버로만 갑니다. */
+export async function addQbittorrentTarget(input: {
+  label: string
+  origin: string
+  username: string
+  password: string
+}) {
+  const response = await fetch('/api/qbittorrent/targets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  })
+  const payload = await readJsonOrThrow(response, '보낼 곳을 추가하지 못했어요.')
+  const targets = asTargetList(payload)
+  const addedRow =
+    payload && typeof payload === 'object' && 'added' in payload
+      ? (payload as { added: unknown }).added
+      : null
+  const addedId =
+    addedRow && typeof addedRow === 'object' && typeof (addedRow as TargetDetails).id === 'string'
+      ? (addedRow as TargetDetails).id
+      : ''
+  return { targets, addedId }
+}
+
+/** 화면에서 추가한 보낼 곳을 고칩니다. 비밀번호를 빈 문자열로 보내면 그대로 둡니다. */
+export async function updateQbittorrentTarget(
+  id: string,
+  input: {
+    label: string
+    origin: string
+    username: string
+    password: string
+  },
+) {
+  const response = await fetch(
+    `/api/qbittorrent/targets/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+  )
+  const payload = await readJsonOrThrow(response, '보낼 곳을 고치지 못했어요.')
+  return { targets: asTargetList(payload) }
+}
+
+export async function removeQbittorrentTarget(id: string) {
+  const response = await fetch(
+    `/api/qbittorrent/targets/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  )
+  const payload = await readJsonOrThrow(response, '보낼 곳을 지우지 못했어요.')
+  return { targets: asTargetList(payload) }
+}
+
+export async function fetchQbittorrentTargets(signal?: AbortSignal) {
+  const response = await fetch('/api/qbittorrent/targets', { signal })
+  const payload = await readJsonOrThrow(
+    response,
+    '보낼 곳 목록을 읽지 못했어요.',
+  )
+  return asTargetList(payload)
 }
 
 /** 각 대상에 실제로 접속되는지 서버가 확인합니다. 대상 수 × 시간만큼 걸릴 수 있어요. */
 export async function probeQbittorrentTargets(signal?: AbortSignal) {
   const response = await fetch('/api/qbittorrent/probe', { signal })
-  const payload: unknown = await response.json().catch(() => null)
-  if (!response.ok) {
-    throw new Error(await readError(response))
-  }
+  const payload = await readJsonOrThrow(
+    response,
+    '연결을 확인하지 못했어요.',
+  )
   const raw =
     payload && typeof payload === 'object' && 'targets' in payload
       ? (payload as { targets: unknown }).targets

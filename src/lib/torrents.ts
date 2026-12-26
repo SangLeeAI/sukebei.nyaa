@@ -280,6 +280,7 @@ async function saveWithLocalDownloads(
   items: Listing[],
   signal?: AbortSignal,
   onConflict?: (items: ConflictItem[]) => Promise<ConflictDecisions>,
+  onProgress?: (done: number, total: number) => void,
 ) {
   // 저장 전에 서버에 겹치는 파일이 있는지 물어봅니다.
   const checkResponse = await fetch('/api/torrents/check', {
@@ -337,64 +338,119 @@ async function saveWithLocalDownloads(
       resolution.decisions[item.id] === 'rename' ? 'rename' : 'skip'
   }
 
-  const response = await fetch('/api/torrents/save', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal,
-    body: JSON.stringify({
-      items: items.map((item) => ({ id: item.id, title: item.title })),
-      conflicts,
-    }),
-  })
-  const payload: unknown = await response.json().catch(() => null)
-  if (!response.ok) {
-    throw new Error(await readError(response))
+  // 한 개씩 요청해서 하나 끝날 때마다 진행 숫자를 올립니다.
+  // (한 번에 보내면 다 끝날 때까지 0/N 에 머뭅니다)
+  const savedItems: Listing[] = []
+  const torrentBase64ById: Record<string, string> = {}
+  let skipped = 0
+  let conflictSkipped = 0
+  let directory: string | undefined
+  onProgress?.(0, items.length)
+
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]
+    if (conflicts[item.id] === 'skip') {
+      conflictSkipped += 1
+      onProgress?.(index + 1, items.length)
+      continue
+    }
+    if (index > 0) {
+      // sukebei 에 연달아 요청하지 않도록 간격을 둡니다.
+      await sleep(SERVER_SAVE_GAP_MS, signal)
+    }
+    const response = await fetch('/api/torrents/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        items: [{ id: item.id, title: item.title }],
+        conflicts: conflicts[item.id] ? { [item.id]: conflicts[item.id] } : {},
+      }),
+    })
+    if (!response.ok) {
+      // 폴더에 쓸 수 없는 것처럼 서버 쪽 문제면 나머지도 실패하므로 멈춥니다.
+      throw new Error(await readError(response))
+    }
+    const payload = asSaveResponse(await response.json().catch(() => null))
+    directory = payload.directory ?? directory
+    if (payload.savedIds.includes(item.id)) {
+      savedItems.push(item)
+      const body = payload.torrentBase64ById[item.id]
+      if (body) {
+        torrentBase64ById[item.id] = body
+      }
+    } else {
+      skipped += 1
+    }
+    onProgress?.(index + 1, items.length)
   }
-  const saved =
-    payload &&
-    typeof payload === 'object' &&
-    'saved' in payload &&
-    typeof payload.saved === 'number'
-      ? payload.saved
-      : items.length
-  const skipped =
-    payload &&
-    typeof payload === 'object' &&
-    'skipped' in payload &&
-    typeof payload.skipped === 'number'
-      ? payload.skipped
-      : 0
-  const conflictSkipped =
-    payload &&
-    typeof payload === 'object' &&
-    'conflictSkipped' in payload &&
-    typeof payload.conflictSkipped === 'number'
-      ? payload.conflictSkipped
-      : 0
-  const savedIds =
-    payload &&
-    typeof payload === 'object' &&
-    'savedIds' in payload &&
-    Array.isArray(payload.savedIds)
-      ? payload.savedIds.filter((id): id is string => typeof id === 'string')
-      : items.map((item) => item.id)
-  const savedItems = items.filter((item) => savedIds.includes(item.id))
-  const directory =
-    payload &&
-    typeof payload === 'object' &&
-    'directory' in payload &&
-    typeof payload.directory === 'string'
-      ? payload.directory
-      : undefined
+
   return {
-    saved,
+    saved: savedItems.length,
     skipped,
     conflictSkipped,
     directory,
     method: 'downloads' as const,
     savedItems,
-    torrentBase64ById: {},
+    torrentBase64ById,
   }
+}
+
+/** 서버 저장 요청 사이 간격. */
+const SERVER_SAVE_GAP_MS = 250
+
+function sleep(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const timer = window.setTimeout(resolve, ms)
+    signal?.addEventListener(
+      'abort',
+      () => {
+        window.clearTimeout(timer)
+        reject(new DOMException('Aborted', 'AbortError'))
+      },
+      { once: true },
+    )
+  })
+}
+
+function asSaveResponse(payload: unknown) {
+  const row =
+    payload && typeof payload === 'object'
+      ? (payload as Record<string, unknown>)
+      : {}
+  const savedIds = Array.isArray(row.savedIds)
+    ? row.savedIds.filter((id): id is string => typeof id === 'string')
+    : []
+  const rawBodies =
+    row.torrentBase64ById && typeof row.torrentBase64ById === 'object'
+      ? (row.torrentBase64ById as Record<string, unknown>)
+      : {}
+  const torrentBase64ById: Record<string, string> = {}
+  for (const [id, body] of Object.entries(rawBodies)) {
+    if (typeof body === 'string') {
+      torrentBase64ById[id] = body
+    }
+  }
+  return {
+    savedIds,
+    torrentBase64ById,
+    directory: typeof row.directory === 'string' ? row.directory : undefined,
+  }
+}
+
+/** 서버 컴퓨터의 저장 폴더에 넣기 전에 띄우는 확인 문구. 어느 기기의 폴더인지 분명히 적습니다. */
+function serverSavePrompt(count: number, directory?: string | null) {
+  const target = directory?.trim()
+  const where = target
+    ? `서버 컴퓨터의 ${target}`
+    : '서버 컴퓨터의 다운로드 폴더'
+  return count === 1
+    ? `선택한 토렌트를 ${where} 에 저장할까요?`
+    : `선택한 ${count}개 토렌트를 ${where} 에 각각 저장할까요?`
 }
 
 export async function downloadSelectedTorrents(
@@ -403,11 +459,41 @@ export async function downloadSelectedTorrents(
     signal?: AbortSignal
     onProgress?: (done: number, total: number) => void
     onConflict?: (items: ConflictItem[]) => Promise<ConflictDecisions>
+    /**
+     * true면 폴더 선택 창을 띄우지 않고 서버 컴퓨터의 저장 폴더에 바로 넣습니다.
+     * 화면에서 저장 폴더를 직접 지정한 경우에 씁니다.
+     */
+    saveToServer?: boolean
+    /** 확인 창에 보여 줄 서버 저장 폴더 경로 (saveToServer일 때) */
+    serverDirectory?: string
   },
 ): Promise<DownloadOutcome> {
   const signal = options?.signal
   if (items.length === 0) {
     return { saved: 0, skipped: 0, savedItems: [], torrentBase64ById: {} }
+  }
+
+  // 저장 폴더를 직접 지정했다면 이 기기의 폴더 선택 창을 띄우지 않고 서버에 바로 넣습니다.
+  if (options?.saveToServer) {
+    const confirmed = window.confirm(
+      serverSavePrompt(items.length, options.serverDirectory),
+    )
+    if (!confirmed) {
+      return {
+        saved: 0,
+        skipped: 0,
+        cancelled: true,
+        savedItems: [],
+        torrentBase64ById: {},
+      }
+    }
+
+    return saveWithLocalDownloads(
+      items,
+      signal,
+      options?.onConflict,
+      options?.onProgress,
+    )
   }
 
   // 폴더 선택기를 쓸 수 있으면 개수와 관계없이 그쪽으로 보냅니다.
@@ -452,9 +538,7 @@ export async function downloadSelectedTorrents(
     return saveWithFolderPicker(items, directory, options)
   }
 
-  const confirmed = window.confirm(
-    `선택한 ${items.length}개 토렌트를 다운로드 폴더에 각각 저장할까요?`,
-  )
+  const confirmed = window.confirm(serverSavePrompt(items.length, null))
   if (!confirmed) {
     return {
       saved: 0,
@@ -465,6 +549,10 @@ export async function downloadSelectedTorrents(
     }
   }
 
-  options?.onProgress?.(0, items.length)
-  return saveWithLocalDownloads(items, signal, options?.onConflict)
+  return saveWithLocalDownloads(
+    items,
+    signal,
+    options?.onConflict,
+    options?.onProgress,
+  )
 }
