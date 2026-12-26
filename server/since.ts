@@ -47,10 +47,10 @@ export function sinceCutoffUnix(ymd: string) {
 }
 
 /** 시작일부터 볼 기간. 클라이언트와 같은 값을 씁니다. */
-export type SinceSpanId = 'day' | 'week' | 'month'
+export type SinceSpanId = 'day' | 'week' | 'month' | 'today'
 
 export function resolveSpan(raw: string | null | undefined): SinceSpanId {
-  if (raw === 'day' || raw === 'week' || raw === 'month') {
+  if (raw === 'day' || raw === 'week' || raw === 'month' || raw === 'today') {
     return raw
   }
   return 'month'
@@ -91,16 +91,20 @@ function addMonthsYmd(ymd: string, months: number) {
 
 /**
  * 시작일과 기간의 끝 날짜. 끝 날짜도 포함하고, 오늘보다 뒤면 오늘입니다.
- * 하루까지는 시작일, 일주일후는 7일 뒤, 한달후까지는 한 달 뒤입니다.
+ * 하루까지는 시작일, 일주일후는 7일 뒤, 한달후까지는 한 달 뒤,
+ * 오늘까지는 시작일부터 오늘입니다.
  */
 export function untilYmd(since: string, span: SinceSpanId, now = new Date()) {
+  const today = formatYmd(now)
+  if (span === 'today') {
+    return today
+  }
   let end = since
   if (span === 'week') {
     end = addDaysYmd(since, 7)
   } else if (span === 'month') {
     end = addMonthsYmd(since, 1)
   }
-  const today = formatYmd(now)
   return end > today ? today : end
 }
 

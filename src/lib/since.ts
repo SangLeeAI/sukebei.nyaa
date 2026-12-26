@@ -6,6 +6,7 @@ export const SINCE_SPANS = [
   { id: 'day', label: '하루까지' },
   { id: 'week', label: '일주일후' },
   { id: 'month', label: '한달후까지' },
+  { id: 'today', label: '오늘까지' },
 ] as const
 
 export type SinceSpanId = (typeof SINCE_SPANS)[number]['id']
@@ -63,7 +64,7 @@ export function addMonthsYmd(ymd: string, months: number) {
 }
 
 export function resolveSpan(raw: string | null | undefined): SinceSpanId {
-  if (raw === 'day' || raw === 'week' || raw === 'month') {
+  if (raw === 'day' || raw === 'week' || raw === 'month' || raw === 'today') {
     return raw
   }
   return DEFAULT_SINCE_SPAN
@@ -71,17 +72,21 @@ export function resolveSpan(raw: string | null | undefined): SinceSpanId {
 
 /**
  * 시작일과 기간으로 끝 날짜를 구합니다. 끝 날짜도 포함합니다.
- * 하루까지는 시작일 하루, 일주일후는 7일 뒤, 한달후까지는 한 달 뒤입니다.
+ * 하루까지는 시작일 하루, 일주일후는 7일 뒤, 한달후까지는 한 달 뒤,
+ * 오늘까지는 시작일부터 오늘입니다.
  * 오늘보다 뒤면 오늘로 맞춥니다.
  */
 export function untilYmd(since: string, span: SinceSpanId, now = new Date()) {
+  const today = todayYmd(now)
+  if (span === 'today') {
+    return today
+  }
   let end = since
   if (span === 'week') {
     end = addDaysYmd(since, 7)
   } else if (span === 'month') {
     end = addMonthsYmd(since, 1)
   }
-  const today = todayYmd(now)
   return end > today ? today : end
 }
 

@@ -1212,7 +1212,7 @@ export default function App() {
               </h1>
               <p className="max-w-2xl text-sm text-muted-foreground md:text-base">
                 사이트 검색창에 넣는 것과 같은 검색어를 입력하세요. 시작일부터
-                하루, 일주일 후, 한달 후까지 공개 검색으로 모으고, 제목은 한국어로 옮겨 보여 줍니다.
+                하루, 일주일 후, 한달 후, 오늘까지 공개 검색으로 모으고, 제목은 한국어로 옮겨 보여 줍니다.
               </p>
             </div>
             <div className="flex shrink-0 flex-col gap-2 sm:items-end">
@@ -1302,10 +1302,7 @@ export default function App() {
                   value={spanDraft}
                   disabled={status === 'loading'}
                   onChange={(event) => {
-                    const next = event.target.value
-                    if (next === 'day' || next === 'week' || next === 'month') {
-                      applySinceSpan(next)
-                    }
+                    applySinceSpan(resolveSpan(event.target.value))
                   }}
                 >
                   {SINCE_SPANS.map((span) => (

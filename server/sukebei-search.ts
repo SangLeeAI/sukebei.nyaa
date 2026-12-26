@@ -34,7 +34,7 @@ export type SearchResponse = {
   query: string
   since: string
   until: string
-  span: 'day' | 'week' | 'month'
+  span: 'day' | 'week' | 'month' | 'today'
   pagesFetched: number
   itemCount: number
   items: Listing[]
