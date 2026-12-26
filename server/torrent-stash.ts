@@ -3,6 +3,7 @@ import path from 'node:path'
 import { SearchError } from './sukebei-search.ts'
 import { fetchTorrentFile, parseTorrentId } from './sukebei-torrent.ts'
 import { formatYmd } from './since.ts'
+import { rememberDownloaded } from './downloaded-db.ts'
 
 export const TORRENT_STASH_DIR = path.resolve(
   import.meta.dirname,
@@ -142,6 +143,8 @@ export async function stashTorrentFiles(
     saved.push({ ...item, filePath: target })
   }
 
+  // 받은 글은 다음 검색에서 "받음"으로 표시합니다.
+  rememberDownloaded(saved.map((item) => item.itemId))
   return saved
 }
 

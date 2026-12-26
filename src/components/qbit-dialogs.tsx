@@ -1,6 +1,8 @@
+import { useEffect, useState } from 'react'
 import { ListPlus, LoaderCircle, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import type { PendingTorrent, ProbedTarget, TargetDetails } from '@/lib/pending'
 import { TargetManager, type TargetFormValue } from '@/components/qbit-target-manager'
@@ -26,6 +28,7 @@ export function TargetSelect({
   probeError,
   onProbe,
   onManage,
+  onSaveCredentials,
 }: {
   targets: ProbedTarget[]
   value: string
@@ -36,8 +39,26 @@ export function TargetSelect({
   onProbe?: () => void
   /** "직접 추가·관리" 버튼. 누르면 보낼 곳을 편집하는 창을 엽니다. */
   onManage?: () => void
+  /** 인증이 필요한 대상의 계정을 저장합니다. */
+  onSaveCredentials?: (
+    id: string,
+    username: string,
+    password: string,
+  ) => Promise<void>
 }) {
-  if (targets.length === 0) {
+  const current = targets.find((target) => target.id === value) ?? targets[0]
+  const [username, setUsername] = useState(current?.username ?? '')
+  const [password, setPassword] = useState('')
+  const [savingAuth, setSavingAuth] = useState(false)
+  const [authError, setAuthError] = useState<string | null>(null)
+
+  useEffect(() => {
+    setUsername(current?.username ?? '')
+    setPassword('')
+    setAuthError(null)
+  }, [current?.id, current?.username])
+
+  if (targets.length === 0 || !current) {
     return (
       <div className="rounded-lg border bg-muted/40 p-3">
         <p className="text-sm text-destructive" data-testid="qbit-target-none">
@@ -60,7 +81,6 @@ export function TargetSelect({
     )
   }
 
-  const current = targets.find((target) => target.id === value) ?? targets[0]
   const state = probeState(current)
 
   return (
@@ -143,6 +163,69 @@ export function TargetSelect({
       ) : null}
       {probeError ? (
         <p className="mt-1.5 text-xs text-destructive">{probeError}</p>
+      ) : null}
+      {current.authRequired && onSaveCredentials ? (
+        <div className="mt-2 space-y-2" data-testid="qbit-auth-fields">
+          <p className="text-xs text-muted-foreground">
+            이 Web UI는 사용자 이름과 비밀번호가 필요해요.
+          </p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="text-xs font-medium text-muted-foreground">
+              사용자 이름
+              <Input
+                data-testid="qbit-auth-username"
+                className="mt-1 font-mono text-xs"
+                value={username}
+                autoComplete="username"
+                disabled={disabled || savingAuth}
+                onChange={(event) => setUsername(event.target.value)}
+              />
+            </label>
+            <label className="text-xs font-medium text-muted-foreground">
+              비밀번호
+              <Input
+                data-testid="qbit-auth-password"
+                className="mt-1 font-mono text-xs"
+                type="password"
+                value={password}
+                placeholder="비워 두면 저장된 비밀번호"
+                autoComplete="current-password"
+                disabled={disabled || savingAuth}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+            </label>
+          </div>
+          {authError ? (
+            <p role="alert" className="text-xs text-destructive">
+              {authError}
+            </p>
+          ) : null}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="qbit-auth-save"
+            disabled={disabled || savingAuth}
+            onClick={() => {
+              setSavingAuth(true)
+              setAuthError(null)
+              void onSaveCredentials(current.id, username, password)
+                .catch((cause) => {
+                  setAuthError(
+                    cause instanceof Error
+                      ? cause.message
+                      : '계정을 저장하지 못했어요.',
+                  )
+                })
+                .finally(() => setSavingAuth(false))
+            }}
+          >
+            {savingAuth ? (
+              <LoaderCircle data-icon="inline-start" className="animate-spin" />
+            ) : null}
+            계정 저장
+          </Button>
+        </div>
       ) : null}
     </div>
   )
@@ -238,6 +321,7 @@ export function QbitPromptDialog({
   onTargetChange,
   onProbe,
   onManage,
+  onSaveCredentials,
   onAdd,
   onLater,
 }: {
@@ -252,6 +336,11 @@ export function QbitPromptDialog({
   onTargetChange: (id: string) => void
   onProbe?: () => void
   onManage?: () => void
+  onSaveCredentials?: (
+    id: string,
+    username: string,
+    password: string,
+  ) => Promise<void>
   onAdd: () => void
   onLater: () => void
 }) {
@@ -287,6 +376,7 @@ export function QbitPromptDialog({
             probeError={probeError}
             onProbe={onProbe}
             onManage={onManage}
+            onSaveCredentials={onSaveCredentials}
           />
         </div>
         {error ? (
@@ -339,6 +429,7 @@ export function PendingQbitDialog({
   onTargetChange,
   onProbe,
   onManage,
+  onSaveCredentials,
   onAdd,
   onDelete,
 }: {
@@ -359,6 +450,11 @@ export function PendingQbitDialog({
   onTargetChange: (id: string) => void
   onProbe?: () => void
   onManage?: () => void
+  onSaveCredentials?: (
+    id: string,
+    username: string,
+    password: string,
+  ) => Promise<void>
   onAdd: () => void
   onDelete: () => void
 }) {
@@ -471,6 +567,7 @@ export function PendingQbitDialog({
             probeError={probeError}
             onProbe={onProbe}
             onManage={onManage}
+            onSaveCredentials={onSaveCredentials}
           />
           <div className="mt-3 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <Button

@@ -93,8 +93,8 @@ export function SavedQueriesDialog({
             저장된 검색어
           </h2>
           <p className="text-sm text-muted-foreground">
-            토렌트를 받았던 검색어와 마지막 글입니다. 제목을 고르면 검색창과
-            시작일에 넣습니다. 삭제는 오른쪽 버튼으로만 합니다.
+            토렌트를 받았던 검색어와 마지막 글입니다. 제목을 고르면 검색창에
+            넣고, 지금 지정한 시작일과 기간으로 다시 찾습니다. 삭제는 오른쪽 버튼으로만 합니다.
           </p>
           <div className="flex items-center gap-2 text-sm">
             <label

@@ -61,6 +61,7 @@ import {
   fetchPendingTorrents,
   fetchQbittorrentTargets,
   probeQbittorrentTargets,
+  saveQbittorrentCredentials,
   removeQbittorrentTarget,
   savePendingTorrents,
   stashDownloadedTorrents,
@@ -71,9 +72,16 @@ import {
 } from '@/lib/pending'
 import { searchListings, type Listing, type SearchResponse } from '@/lib/search'
 import {
+  fetchDownloadedIds,
+  rememberDownloadedIds,
+} from '@/lib/downloaded'
+import {
   formatYmd,
   resolveSince,
+  resolveSpan,
+  SINCE_SPANS,
   todayYmd,
+  type SinceSpanId,
 } from '@/lib/since'
 import {
   downloadSelectedTorrents,
@@ -95,6 +103,14 @@ function readSinceParam() {
   return resolveSince(new URLSearchParams(window.location.search).get('since'))
 }
 
+function readSpanParam() {
+  return resolveSpan(new URLSearchParams(window.location.search).get('span'))
+}
+
+function rangeLabel(since: string, until: string) {
+  return since === until ? since : `${since} – ${until}`
+}
+
 function parseMinSeeders(raw: string) {
   const trimmed = raw.trim()
   if (!trimmed) {
@@ -109,6 +125,10 @@ function parseMinSeeders(raw: string) {
 
 function normalizeSeedDraft(raw: string) {
   return String(parseMinSeeders(raw))
+}
+
+function googleSearchUrl(query: string) {
+  return `https://www.google.com/search?q=${encodeURIComponent(query)}`
 }
 
 function formatDate(iso: string) {
@@ -137,7 +157,7 @@ function listingDateYmd(item: Listing) {
 
 function stoppedCopy(result: SearchResponse) {
   if (result.stoppedReason === 'page-limit') {
-    return '공개 검색 페이지 한도에 닿아 여기서 멈췄어요. 검색어를 더 구체적으로 줄이면 빠짐없이 보기 쉬워요.'
+    return '공개 검색이 최신 결과 한도에 닿아, 그날까지 다 보지 못했을 수 있어요. 검색어를 더 구체적으로 줄이면 빠짐없이 보기 쉬워요.'
   }
   if (result.stoppedReason === 'window') {
     return `${result.since}보다 오래된 항목이 나와 여기서 멈췄어요.`
@@ -154,7 +174,9 @@ export default function App() {
   const [translating, setTranslating] = useState(false)
   const [seedDraft, setSeedDraft] = useState(String(DEFAULT_MIN_SEEDERS))
   const [sinceDraft, setSinceDraft] = useState(readSinceParam)
+  const [spanDraft, setSpanDraft] = useState(readSpanParam)
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  const [downloadedIds, setDownloadedIds] = useState<Set<string>>(() => new Set())
   const [downloading, setDownloading] = useState(false)
   const [downloadNote, setDownloadNote] = useState<string | null>(null)
   const [coverOpen, setCoverOpen] = useState(false)
@@ -243,9 +265,9 @@ export default function App() {
       return null
     }
     if (visibleItems.length === result.itemCount) {
-      return `${result.since}–오늘 · ${visibleItems.length}건 · ${result.pagesFetched}페이지 · 시드 ${minSeeders}↑`
+      return `${rangeLabel(result.since, result.until)} · ${visibleItems.length}건 · ${result.pagesFetched}페이지 · 시드 ${minSeeders}↑`
     }
-    return `${result.since}–오늘 · ${visibleItems.length}건 표시 · 전체 ${result.itemCount}건 · 시드 ${minSeeders}↑`
+    return `${rangeLabel(result.since, result.until)} · ${visibleItems.length}건 표시 · 전체 ${result.itemCount}건 · 시드 ${minSeeders}↑`
   }, [minSeeders, result, visibleItems.length])
   const matchingLastDownload =
     lastDownload && queryKey(lastDownload.query) === queryKey(draft)
@@ -358,11 +380,11 @@ export default function App() {
       setCoverOpen(false)
       if (result.status === 'missing') {
         setDownloadNote(
-          `JavDB에 ${code} 표지가 없어요. ${copyNote(code, copied)}`,
+          `JavBus에 ${code} 표지가 없어요. ${copyNote(code, copied)}`,
         )
       } else if (result.reason === 'blocked') {
         setDownloadNote(
-          `JavDB가 잠시 검색을 막고 있어 ${code} 표지를 가져올 수 없어요. 잠시 뒤 다시 눌러 주세요. ${copyNote(code, copied)}`,
+          `JavBus가 잠시 표지 조회를 막고 있어 ${code} 표지를 가져올 수 없어요. 잠시 뒤 다시 눌러 주세요. ${copyNote(code, copied)}`,
         )
       } else {
         setDownloadNote(
@@ -463,6 +485,22 @@ export default function App() {
 
       const savedItems = outcome.savedItems ?? []
       const query = result?.query ?? draft.trim()
+      if (savedItems.length > 0) {
+        const savedIds = savedItems.map((item) => item.id)
+        setDownloadedIds((current) => {
+          const next = new Set(current)
+          for (const id of savedIds) {
+            next.add(id)
+          }
+          return next
+        })
+        try {
+          const ids = await rememberDownloadedIds(savedIds)
+          setDownloadedIds(new Set(ids))
+        } catch {
+          // 기록에 실패해도 방금 받은 표시는 이번 화면에 남깁니다.
+        }
+      }
       // 저장 뒤에도 기록·보관이 남아 있으니, 끝날 때까지 그렇다고 알려 둡니다.
       setDownloadNote(
         savedItems.length > 0 && query
@@ -532,6 +570,7 @@ export default function App() {
           setPromptIds(justIds)
           setQbitError(null)
           setQbitPromptOpen(true)
+          void probeQbitTargets()
         } catch (stashError) {
           setDownloadNote(
             stashError instanceof Error
@@ -621,10 +660,23 @@ export default function App() {
     if (!lastDownload) {
       return
     }
-    const date = resolveSince(lastDownload.date)
+    applySinceDate(resolveSince(lastDownload.date))
+  }
+
+  /** 시작일을 바꾸고, 검색어가 있으면 그 날짜와 지금 기간으로 다시 찾습니다. */
+  function applySinceDate(next: string) {
+    const date = resolveSince(next)
     setSinceDraft(date)
     if (draft.trim()) {
-      void runSearch(draft, date)
+      void runSearch(draft, date, spanDraft)
+    }
+  }
+
+  /** 시작일은 그대로 두고, 시작일부터 볼 기간만 바꿉니다. */
+  function applySinceSpan(id: SinceSpanId) {
+    setSpanDraft(id)
+    if (draft.trim()) {
+      void runSearch(draft, resolveSince(sinceDraft), id)
     }
   }
 
@@ -648,12 +700,11 @@ export default function App() {
   }
 
   function applySavedQuery(record: LastDownloadRecord) {
-    const date = resolveSince(record.date)
+    // 시작일은 마지막 받은 글이 아니라, 지금 지정한 시작일과 기간을 그대로 씁니다.
     setDraft(record.query)
-    setSinceDraft(date)
     setLastDownload(record)
     setSavedOpen(false)
-    void runSearch(record.query, date)
+    void runSearch(record.query, resolveSince(sinceDraft), spanDraft)
   }
 
   async function handleDeleteSavedQuery(record: LastDownloadRecord) {
@@ -762,7 +813,11 @@ export default function App() {
     }
   }
 
-  async function runSearch(raw: string, sinceValue = resolveSince(sinceDraft)) {
+  async function runSearch(
+    raw: string,
+    sinceValue = resolveSince(sinceDraft),
+    spanValue = spanDraft,
+  ) {
     const query = raw.trim()
     if (!query) {
       setError('검색어를 입력하세요.')
@@ -782,6 +837,7 @@ export default function App() {
     const next = new URL(window.location.href)
     next.searchParams.set('q', query)
     next.searchParams.set('since', sinceValue)
+    next.searchParams.set('span', spanValue)
     window.history.replaceState(
       {},
       '',
@@ -797,7 +853,12 @@ export default function App() {
     setDownloading(false)
 
     try {
-      const payload = await searchListings(query, sinceValue, controller.signal)
+      const payload = await searchListings(
+        query,
+        sinceValue,
+        spanValue,
+        controller.signal,
+      )
       setResult(payload)
       setStatus('idle')
     } catch (cause) {
@@ -832,6 +893,21 @@ export default function App() {
       .catch(() => {
         setPendingItems([])
       })
+  }, [])
+
+  // 예전에 받은 글 번호. 검색 결과에 다시 나오면 "받음"을 붙입니다.
+  useEffect(() => {
+    const controller = new AbortController()
+    void fetchDownloadedIds(controller.signal)
+      .then((ids) => {
+        if (!controller.signal.aborted) {
+          setDownloadedIds(new Set(ids))
+        }
+      })
+      .catch(() => {
+        // 기록을 못 읽어도 검색은 그대로 합니다.
+      })
+    return () => controller.abort()
   }, [])
 
   // 서버 컴퓨터의 토렌트 저장 폴더. 직접 지정했으면(기본값 아니면) 확인 문구와 저장 경로에 씁니다.
@@ -973,6 +1049,16 @@ export default function App() {
       // 저장소를 쓸 수 없어도 동작에는 영향이 없습니다.
     }
   }, [qbitTargetId])
+
+  async function saveQbitCredentials(
+    id: string,
+    username: string,
+    password: string,
+  ) {
+    await saveQbittorrentCredentials(id, { username, password })
+    await loadQbitTargets()
+    await probeQbitTargets()
+  }
 
   async function probeQbitTargets() {
     if (qbitProbing) {
@@ -1125,8 +1211,8 @@ export default function App() {
                 sukebei 검색
               </h1>
               <p className="max-w-2xl text-sm text-muted-foreground md:text-base">
-                사이트 검색창에 넣는 것과 같은 검색어를 입력하세요. 시작일부터 오늘까지
-                공개 검색으로 모으고, 제목은 한국어로 옮겨 보여 줍니다.
+                사이트 검색창에 넣는 것과 같은 검색어를 입력하세요. 시작일부터
+                하루, 일주일 후, 한달 후까지 공개 검색으로 모으고, 제목은 한국어로 옮겨 보여 줍니다.
               </p>
             </div>
             <div className="flex shrink-0 flex-col gap-2 sm:items-end">
@@ -1147,6 +1233,7 @@ export default function App() {
                 onClick={() => {
                   setQbitError(null)
                   setPendingOpen(true)
+                  void probeQbitTargets()
                 }}
               >
                 <ListTodo data-icon="inline-start" />
@@ -1199,25 +1286,41 @@ export default function App() {
               autoFocus
               disabled={status === 'loading'}
             />
-            <div className="flex h-12 shrink-0 items-center gap-2 rounded-lg border border-input px-3 sm:w-auto">
+            <div className="flex min-h-12 shrink-0 flex-wrap items-center gap-2 rounded-lg border border-input px-3 py-1 sm:h-12 sm:flex-nowrap sm:py-0 sm:w-auto">
               <label
-                htmlFor="since-date"
+                htmlFor="since-preset"
                 className="shrink-0 text-sm font-medium text-muted-foreground"
               >
                 시작일
               </label>
+              <div className="w-[8.75rem] shrink-0">
+                <Select
+                  id="since-preset"
+                  data-testid="since-preset"
+                  aria-label="시작일부터 볼 기간"
+                  className="h-11 border-0 bg-transparent shadow-none focus-visible:ring-0"
+                  value={spanDraft}
+                  disabled={status === 'loading'}
+                  onChange={(event) => {
+                    const next = event.target.value
+                    if (next === 'day' || next === 'week' || next === 'month') {
+                      applySinceSpan(next)
+                    }
+                  }}
+                >
+                  {SINCE_SPANS.map((span) => (
+                    <option key={span.id} value={span.id}>
+                      {span.label}
+                    </option>
+                  ))}
+                </Select>
+              </div>
               <Input
                 id="since-date"
                 type="date"
                 max={todayYmd()}
                 value={sinceDraft}
-                onChange={(event) => {
-                  const next = resolveSince(event.target.value)
-                  setSinceDraft(next)
-                  if (draft.trim()) {
-                    void runSearch(draft, next)
-                  }
-                }}
+                onChange={(event) => applySinceDate(event.target.value)}
                 aria-label="검색 시작일"
                 className="h-11 w-[11.5rem] border-0 bg-transparent px-0 text-base shadow-none focus-visible:ring-0 md:text-sm"
                 disabled={status === 'loading'}
@@ -1264,7 +1367,16 @@ export default function App() {
               data-testid="query-translation"
               className="text-sm text-muted-foreground"
             >
-              <span className="font-medium text-foreground">{draft.trim()}</span>{' '}
+              <a
+                href={googleSearchUrl(draft.trim())}
+                target="_blank"
+                rel="noreferrer"
+                data-testid="query-google-search"
+                title={`${draft.trim()} 구글에서 검색`}
+                className="font-medium text-foreground underline-offset-2 hover:underline"
+              >
+                {draft.trim()}
+              </a>{' '}
               → {queryKoOf(draft)}
             </p>
           ) : null}
@@ -1364,8 +1476,8 @@ export default function App() {
             <LoaderCircle className="size-8 animate-spin text-muted-foreground" />
             <p className="font-medium">목록을 불러오는 중…</p>
             <p className="max-w-md text-sm text-muted-foreground">
-              최신 페이지부터 순서대로 확인하고, 시작일보다 오래된 항목이 나오면
-              멈춥니다.
+              최신 페이지부터 순서대로 확인합니다. 사이트가 최신 1000건만 보여 주면
+              검색어를 나눠, 고른 시작일까지 다시 찾습니다.
             </p>
           </div>
         ) : null}
@@ -1386,8 +1498,10 @@ export default function App() {
             <p className="font-medium">시작일 이후 맞는 결과가 없어요</p>
             <p className="mx-auto mt-1 max-w-md text-sm text-muted-foreground">
               “{result.query}”{queryKoOf(result.query) ? ` (${queryKoOf(result.query)})` : ''}
-              에 해당하는 글이 {result.since}부터 오늘 사이에 없거나,
-              더 오래됐어요. 시작일을 앞당기거나 다른 검색어를 시도해 보세요.
+              에 해당하는 글이 {rangeLabel(result.since, result.until)} 사이에 없습니다.
+              {result.stoppedReason === 'page-limit'
+                ? ' 공개 검색 한도 때문에 그날 결과를 다 가져오지 못했을 수 있어요.'
+                : ' 시작일을 바꾸거나 다른 검색어를 시도해 보세요.'}
             </p>
           </div>
         ) : null}
@@ -1407,7 +1521,7 @@ export default function App() {
             <div className="flex flex-col gap-1 md:flex-row md:items-end md:justify-between">
               <div>
                 <h2 className="font-heading text-lg">
-                  “{result.query}” {result.since} – 오늘
+                  “{result.query}” {rangeLabel(result.since, result.until)}
                   {queryKoOf(result.query) ? (
                     <span
                       data-testid="result-query-translation"
@@ -1516,7 +1630,7 @@ export default function App() {
 
             <LazyList
               // 검색 결과·시드 기준·페이지 크기가 바뀌면 첫 묶음부터 다시 그립니다.
-              key={`${result.query}|${result.since}|${minSeeders}|${pageSize}|${sortOrder}`}
+              key={`${result.query}|${result.since}|${result.until}|${minSeeders}|${pageSize}|${sortOrder}`}
               className="divide-y overflow-hidden rounded-xl border bg-card"
               items={visibleItems}
               pageSize={pageSize}
@@ -1529,6 +1643,7 @@ export default function App() {
                     translated[item.category] ?? categoryLabel(item.category)
                   }
                   checked={selected.has(item.id)}
+                  downloaded={downloadedIds.has(item.id)}
                   onCheckedChange={(checked) => toggleSelected(item.id, checked)}
                   onProductCodeClick={(code) => void openCoverForCode(code)}
                 />
@@ -1552,6 +1667,7 @@ export default function App() {
         }}
         onProbe={() => void probeQbitTargets()}
         onManage={() => void openQbitManage()}
+        onSaveCredentials={saveQbitCredentials}
         onLater={() => {
           setQbitPromptOpen(false)
           setQbitError(null)
@@ -1603,6 +1719,7 @@ export default function App() {
         }}
         onProbe={() => void probeQbitTargets()}
         onManage={() => void openQbitManage()}
+        onSaveCredentials={saveQbitCredentials}
         onAdd={() => {
           void addIdsToQbittorrent([...pendingSelected]).then((ok) => {
             if (ok) {
@@ -1820,6 +1937,7 @@ function ResultRow({
   titleKo,
   categoryKo,
   checked,
+  downloaded,
   onCheckedChange,
   onProductCodeClick,
 }: {
@@ -1827,6 +1945,7 @@ function ResultRow({
   titleKo: string
   categoryKo: string
   checked: boolean
+  downloaded: boolean
   onCheckedChange: (checked: boolean) => void
   onProductCodeClick: (code: string) => void
 }) {
@@ -1888,6 +2007,15 @@ function ResultRow({
             <Badge variant="secondary" title={item.category}>
               {categoryKo}
             </Badge>
+            {downloaded ? (
+              <Badge
+                variant="outline"
+                data-testid={`downloaded-${item.id}`}
+                title="이전에 받은 토렌트예요."
+              >
+                받음
+              </Badge>
+            ) : null}
             <span>{formatDate(item.date)}</span>
             <span>{item.size || '용량 없음'}</span>
             <span className="inline-flex items-center gap-1">

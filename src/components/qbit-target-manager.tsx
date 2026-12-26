@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { LoaderCircle, Lock, Pencil, Plus, Trash2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import type { TargetDetails } from '@/lib/pending'
+import { checkQbittorrentAuth, type TargetDetails } from '@/lib/pending'
 
 export type TargetFormValue = {
   label: string
@@ -44,6 +44,10 @@ export function TargetManager({
   const [editing, setEditing] = useState<'new' | string | null>(null)
   const [form, setForm] = useState<TargetFormValue>(EMPTY_FORM)
   const [formError, setFormError] = useState<string | null>(null)
+  const [authState, setAuthState] = useState<
+    'idle' | 'checking' | 'needed' | 'open' | 'error'
+  >('idle')
+  const [authNote, setAuthNote] = useState('')
   const firstFieldRef = useRef<HTMLInputElement>(null)
 
   // 폼이 열리면 첫 칸에 바로 입력할 수 있게 초점을 둡니다.
@@ -61,6 +65,8 @@ export function TargetManager({
   function openAdd() {
     setForm(EMPTY_FORM)
     setFormError(null)
+    setAuthState('idle')
+    setAuthNote('')
     setEditing('new')
   }
 
@@ -73,13 +79,74 @@ export function TargetManager({
       password: '',
     })
     setFormError(null)
+    setAuthState('idle')
+    setAuthNote('')
     setEditing(target.id)
   }
 
   function closeForm() {
     setEditing(null)
     setFormError(null)
+    setAuthState('idle')
+    setAuthNote('')
   }
+
+  // 주소를 적으면 로그인 없이 붙어 보고, 인증이 필요할 때만 계정 칸을 엽니다.
+  useEffect(() => {
+    if (!editing) {
+      return
+    }
+    const origin = form.origin.trim()
+    if (!origin) {
+      setAuthState('idle')
+      setAuthNote('')
+      return
+    }
+    const controller = new AbortController()
+    setAuthState('checking')
+    setAuthNote('인증이 필요한지 확인하는 중…')
+    const timer = window.setTimeout(() => {
+      void checkQbittorrentAuth(origin, controller.signal)
+        .then((result) => {
+          if (controller.signal.aborted) {
+            return
+          }
+          if (!result.reachable) {
+            setAuthState('error')
+            setAuthNote(
+              result.error || '이 주소에 연결하지 못했어요. 주소와 포트를 확인해 주세요.',
+            )
+            return
+          }
+          if (result.authRequired) {
+            setAuthState('needed')
+            setAuthNote('이 Web UI는 사용자 이름과 비밀번호가 필요해요.')
+            return
+          }
+          setAuthState('open')
+          setAuthNote(
+            result.version
+              ? `인증 없이 연결됩니다 · qBittorrent ${result.version}`
+              : '인증 없이 연결됩니다.',
+          )
+        })
+        .catch((cause) => {
+          if (controller.signal.aborted) {
+            return
+          }
+          setAuthState('error')
+          setAuthNote(
+            cause instanceof Error
+              ? cause.message
+              : '인증이 필요한지 확인하지 못했어요.',
+          )
+        })
+    }, 400)
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [editing, form.origin])
 
   function edit(key: keyof TargetFormValue, value: string) {
     setForm((current) => ({ ...current, [key]: value }))
@@ -202,38 +269,52 @@ export function TargetManager({
             onChange={(value) => edit('origin', value)}
             onSubmit={() => void submit()}
           />
-          <div className="grid gap-2 sm:grid-cols-2">
-            <Field
-              id="qbit-target-username"
-              label="사용자 이름"
-              hint="비워 두면 기본 계정"
-              value={form.username}
-              placeholder="admin"
-              autoComplete="username"
-              onChange={(value) => edit('username', value)}
-              onSubmit={() => void submit()}
-            />
-            <Field
-              id="qbit-target-password"
-              label="비밀번호"
-              hint={
-                editing === 'new'
-                  ? '비워 두면 기본 비밀번호'
-                  : editingTarget?.hasPassword
-                    ? '비워 두면 지금 비밀번호를 그대로 둡니다'
-                    : '비워 두면 기본 비밀번호'
+          {authNote ? (
+            <p
+              className={
+                authState === 'error'
+                  ? 'text-xs text-destructive'
+                  : 'text-xs text-muted-foreground'
               }
-              value={form.password}
-              placeholder={
-                editing !== 'new' && editingTarget?.hasPassword
-                  ? '저장된 비밀번호 있음'
-                  : ''
-              }
-              type="password"
-              autoComplete="new-password"
-              onChange={(value) => edit('password', value)}
-            />
-          </div>
+              data-testid="qbit-target-auth-note"
+            >
+              {authNote}
+            </p>
+          ) : null}
+          {authState === 'needed' || authState === 'error' ? (
+            <div className="grid gap-2 sm:grid-cols-2" data-testid="qbit-target-auth">
+              <Field
+                id="qbit-target-username"
+                label="사용자 이름"
+                hint="비워 두면 기본 계정"
+                value={form.username}
+                placeholder="admin"
+                autoComplete="username"
+                onChange={(value) => edit('username', value)}
+                onSubmit={() => void submit()}
+              />
+              <Field
+                id="qbit-target-password"
+                label="비밀번호"
+                hint={
+                  editing === 'new'
+                    ? '비워 두면 기본 비밀번호'
+                    : editingTarget?.hasPassword
+                      ? '비워 두면 지금 비밀번호를 그대로 둡니다'
+                      : '비워 두면 기본 비밀번호'
+                }
+                value={form.password}
+                placeholder={
+                  editing !== 'new' && editingTarget?.hasPassword
+                    ? '저장된 비밀번호 있음'
+                    : ''
+                }
+                type="password"
+                autoComplete="new-password"
+                onChange={(value) => edit('password', value)}
+              />
+            </div>
+          ) : null}
           {formError ? (
             <p role="alert" className="text-sm text-destructive">
               {formError}

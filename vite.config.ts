@@ -40,16 +40,24 @@ import {
 } from './server/pending-db.ts'
 import {
   addTorrentFilesToQbittorrent,
+  checkQbittorrentAuth,
   forgetQbittorrentSession,
   probeQbittorrentTargets,
 } from './server/qbittorrent.ts'
 import {
   addQbittorrentTarget,
   listPublicTargets,
+  parseTargetUrl,
   removeQbittorrentTarget,
+  saveTargetCredentials,
   updateQbittorrentTarget,
 } from './server/qbittorrent-targets.ts'
 import { parseStashItems, removeStashedTorrentFiles, stashTorrentFiles } from './server/torrent-stash.ts'
+import {
+  listDownloadedIds,
+  parseDownloadedIds,
+  rememberDownloaded,
+} from './server/downloaded-db.ts'
 import { translateTexts } from './server/translate-ko.ts'
 import { findCover, lookupCachedCover } from './server/cover.ts'
 import { isProductCode } from './server/product-code.ts'
@@ -141,6 +149,7 @@ function localApiPlugin(): Plugin {
               url.searchParams.get('q') ?? '',
               controller.signal,
               url.searchParams.get('since'),
+              url.searchParams.get('span'),
             )
             sendJson(res, 200, result)
           } catch (cause) {
@@ -468,6 +477,40 @@ function localApiPlugin(): Plugin {
           return
         }
 
+        if (url.pathname === '/api/downloaded') {
+          if (req.method === 'GET') {
+            try {
+              sendJson(res, 200, { ids: listDownloadedIds() })
+            } catch (cause) {
+              const message =
+                cause instanceof Error
+                  ? cause.message
+                  : '받은 글 목록을 읽지 못했어요.'
+              sendJson(res, 500, { error: message })
+            }
+            return
+          }
+          if (req.method === 'POST') {
+            try {
+              const ids = parseDownloadedIds(await readJsonBody(req))
+              rememberDownloaded(ids)
+              sendJson(res, 200, { ids: listDownloadedIds() })
+            } catch (cause) {
+              const status = cause instanceof SearchError ? cause.status : 500
+              const message =
+                cause instanceof Error
+                  ? cause.message
+                  : '받은 글을 기록하지 못했어요.'
+              sendJson(res, status, { error: message })
+            }
+            return
+          }
+          res.statusCode = 405
+          res.setHeader('Allow', 'GET, POST')
+          res.end()
+          return
+        }
+
         if (url.pathname === '/api/pending') {
           if (req.method === 'GET') {
             try {
@@ -595,9 +638,34 @@ function localApiPlugin(): Plugin {
         // `/api/qbittorrent/targets/<id>` — 수동으로 추가한 대상을 고치거나 지웁니다.
         if (url.pathname.startsWith('/api/qbittorrent/targets/')) {
           try {
-            const targetId = decodeURIComponent(
+            const rawId = decodeURIComponent(
               url.pathname.slice('/api/qbittorrent/targets/'.length),
             )
+            const credentialsMatch = /^(.*)\/credentials$/.exec(rawId)
+            if (credentialsMatch) {
+              if (req.method !== 'PUT') {
+                res.statusCode = 405
+                res.setHeader('Allow', 'PUT')
+                res.end()
+                return
+              }
+              const updated = saveTargetCredentials(
+                credentialsMatch[1],
+                await readJsonBody(req),
+              )
+              forgetQbittorrentSession(updated.origin)
+              sendJson(res, 200, {
+                updated: {
+                  id: updated.id,
+                  label: updated.label,
+                  origin: updated.origin,
+                  source: updated.source,
+                },
+                targets: listPublicTargets(),
+              })
+              return
+            }
+            const targetId = rawId
             const body: unknown =
               req.method === 'PUT' ? await readJsonBody(req) : {}
 
@@ -645,6 +713,54 @@ function localApiPlugin(): Plugin {
                 ? cause.message
                 : 'qBittorrent 대상을 고치지 못했어요.'
             sendJson(res, status, { error: message })
+          }
+          return
+        }
+
+        if (url.pathname === '/api/qbittorrent/auth-check') {
+          if (req.method !== 'POST') {
+            res.statusCode = 405
+            res.setHeader('Allow', 'POST')
+            res.end()
+            return
+          }
+          const controller = new AbortController()
+          req.on('aborted', () => controller.abort())
+          try {
+            const body = (await readJsonBody(req)) as Record<string, unknown>
+            const raw = typeof body.origin === 'string' ? body.origin : ''
+            const parsed = parseTargetUrl(raw)
+            if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+              sendJson(res, 400, {
+                error:
+                  'Web UI 주소를 http:// 또는 https:// 로 시작하게 적어 주세요. (예: http://192.168.0.5:8080)',
+              })
+              return
+            }
+            const result = await checkQbittorrentAuth(parsed.origin, controller.signal)
+            if (controller.signal.aborted) {
+              res.statusCode = 499
+              res.end()
+              return
+            }
+            sendJson(res, 200, {
+              origin: parsed.origin,
+              authRequired: result.status === 'auth',
+              reachable: result.status !== 'unreachable',
+              version: result.version,
+              error: 'error' in result ? result.error : '',
+            })
+          } catch (cause) {
+            if (controller.signal.aborted) {
+              res.statusCode = 499
+              res.end()
+              return
+            }
+            const message =
+              cause instanceof Error
+                ? cause.message
+                : '인증이 필요한지 확인하지 못했어요.'
+            sendJson(res, 500, { error: message })
           }
           return
         }

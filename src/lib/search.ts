@@ -16,6 +16,8 @@ export type Listing = {
 export type SearchResponse = {
   query: string
   since: string
+  until: string
+  span: 'day' | 'week' | 'month'
   pagesFetched: number
   itemCount: number
   items: Listing[]
@@ -25,9 +27,10 @@ export type SearchResponse = {
 export async function searchListings(
   query: string,
   since: string,
+  span: string,
   signal?: AbortSignal,
 ) {
-  const params = new URLSearchParams({ q: query, since })
+  const params = new URLSearchParams({ q: query, since, span })
   const response = await fetch(`/api/search?${params.toString()}`, {
     signal,
   })

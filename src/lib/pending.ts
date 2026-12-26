@@ -23,8 +23,8 @@ export type StashItem = {
   filePath: string
 }
 
-async function readError(response: Response) {
-  const payload: unknown = await response.json().catch(() => null)
+/** 이미 읽은 응답 본문에서 서버 error 문구를 꺼냅니다. 본문은 한 번만 읽을 수 있습니다. */
+function readError(payload: unknown, status: number) {
   if (
     payload &&
     typeof payload === 'object' &&
@@ -33,7 +33,7 @@ async function readError(response: Response) {
   ) {
     return payload.error
   }
-  return `요청이 실패했어요. (${response.status})`
+  return `요청이 실패했어요. (${status})`
 }
 
 function asPendingList(payload: unknown): PendingTorrent[] {
@@ -68,7 +68,7 @@ export async function stashDownloadedTorrents(
   })
   const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    throw new Error(await readError(response))
+    throw new Error(readError(payload, response.status))
   }
   if (!payload || typeof payload !== 'object' || !('items' in payload)) {
     return []
@@ -91,7 +91,7 @@ export async function fetchPendingTorrents(signal?: AbortSignal) {
   const response = await fetch('/api/pending', { signal })
   const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    throw new Error(await readError(response))
+    throw new Error(readError(payload, response.status))
   }
   return {
     items: asPendingList(payload),
@@ -117,7 +117,7 @@ export async function savePendingTorrents(
   })
   const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    throw new Error(await readError(response))
+    throw new Error(readError(payload, response.status))
   }
   return asPendingList(payload)
 }
@@ -134,6 +134,9 @@ export type ProbedTarget = QbitTarget & {
   version: string
   /** 비어 있지 않으면 연결·로그인에 실패한 것입니다. */
   error: string
+  /** 로그인 없이 붙었을 때 401·403이면 true입니다. */
+  authRequired?: boolean
+  username?: string
 }
 
 /** 비밀번호는 서버가 브라우저로 보내지 않습니다. 있는지만 알립니다. */
@@ -228,6 +231,42 @@ export async function removeQbittorrentTarget(id: string) {
   return { targets: asTargetList(payload) }
 }
 
+export async function checkQbittorrentAuth(origin: string, signal?: AbortSignal) {
+  const response = await fetch('/api/qbittorrent/auth-check', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({ origin }),
+  })
+  const payload = await readJsonOrThrow(
+    response,
+    '인증이 필요한지 확인하지 못했어요.',
+  )
+  const row = (payload ?? {}) as Record<string, unknown>
+  return {
+    authRequired: row.authRequired === true,
+    reachable: row.reachable === true,
+    version: typeof row.version === 'string' ? row.version : '',
+    error: typeof row.error === 'string' ? row.error : '',
+  }
+}
+
+export async function saveQbittorrentCredentials(
+  id: string,
+  input: { username: string; password: string },
+) {
+  const response = await fetch(
+    `/api/qbittorrent/targets/${encodeURIComponent(id)}/credentials`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+  )
+  const payload = await readJsonOrThrow(response, '계정을 저장하지 못했어요.')
+  return { targets: asTargetList(payload) }
+}
+
 export async function fetchQbittorrentTargets(signal?: AbortSignal) {
   const response = await fetch('/api/qbittorrent/targets', { signal })
   const payload = await readJsonOrThrow(
@@ -270,7 +309,7 @@ export async function addPendingToQbittorrent(
   })
   const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    throw new Error(await readError(response))
+    throw new Error(readError(payload, response.status))
   }
   const source = (payload ?? {}) as {
     added?: unknown
@@ -308,7 +347,7 @@ export async function deletePendingTorrents(
   })
   const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    throw new Error(await readError(response))
+    throw new Error(readError(payload, response.status))
   }
   return {
     removed:

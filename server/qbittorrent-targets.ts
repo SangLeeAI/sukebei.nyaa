@@ -35,6 +35,14 @@ const CONFIG_PATH = path.join(
   'qbittorrent-targets.json',
 )
 
+/** 환경 변수 대상에 화면에서 넣은 계정. 주소·이름은 바꾸지 않습니다. */
+const CREDENTIALS_PATH = path.join(
+  import.meta.dirname,
+  '..',
+  'data',
+  'qbittorrent-credentials.json',
+)
+
 const DEFAULT_LOCAL = ['http://127.0.0.1:8080', 'http://127.0.0.1:8081']
 const LABEL_MAX = 60
 const URL_MAX = 2048
@@ -223,9 +231,122 @@ export function manualTargets(): QbitTarget[] {
   return readStoredTargets().map((row) => ({ ...row, source: 'manual' }))
 }
 
+type CredentialOverride = {
+  username: string
+  password: string
+}
+
+function readCredentialOverrides(): Record<string, CredentialOverride> {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(CREDENTIALS_PATH, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || !('byId' in parsed)) {
+      return {}
+    }
+    const raw = (parsed as { byId: unknown }).byId
+    if (!raw || typeof raw !== 'object') {
+      return {}
+    }
+    const rows: Record<string, CredentialOverride> = {}
+    for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') {
+        continue
+      }
+      const row = value as Record<string, unknown>
+      if (typeof row.username !== 'string' || typeof row.password !== 'string') {
+        continue
+      }
+      rows[id] = { username: row.username, password: row.password }
+    }
+    return rows
+  } catch {
+    return {}
+  }
+}
+
+function writeCredentialOverrides(byId: Record<string, CredentialOverride>) {
+  mkdirSync(path.dirname(CREDENTIALS_PATH), { recursive: true, mode: 0o700 })
+  const temporary = `${CREDENTIALS_PATH}.${process.pid}.tmp`
+  writeFileSync(temporary, JSON.stringify({ byId }, null, 2) + '\n', {
+    mode: 0o600,
+  })
+  renameSync(temporary, CREDENTIALS_PATH)
+}
+
+function applyCredentialOverrides(targets: QbitTarget[]) {
+  const overrides = readCredentialOverrides()
+  return targets.map((target) => {
+    const override = overrides[target.id]
+    if (!override) {
+      return target
+    }
+    return {
+      ...target,
+      username: override.username || target.username,
+      password: override.password || target.password,
+    }
+  })
+}
+
 /** 최종 목록 = 환경 변수 대상 + 화면에서 추가한 대상. 환경 변수 쪽이 먼저 옵니다. */
 export function listQbittorrentTargets(): QbitTarget[] {
-  return [...envTargets(), ...manualTargets()]
+  return applyCredentialOverrides([...envTargets(), ...manualTargets()])
+}
+
+/**
+ * 접속에 쓸 계정을 저장합니다.
+ * 환경 변수 대상은 주소·이름을 그대로 두고 계정만 덮어씁니다.
+ * 비밀번호를 비우면 지금 비밀번호를 그대로 둡니다.
+ */
+export function saveTargetCredentials(
+  id: string,
+  payload: unknown,
+): QbitTarget {
+  const target = findTarget(id)
+  if (!target) {
+    throw new SearchError('보낼 곳을 찾을 수 없어요.', 404)
+  }
+  if (!payload || typeof payload !== 'object') {
+    throw new SearchError('계정 정보를 보내 주세요.', 400)
+  }
+  const row = payload as Record<string, unknown>
+  const username =
+    typeof row.username === 'string' ? row.username.trim() : ''
+  const password = typeof row.password === 'string' ? row.password : ''
+  if (username.length > 128) {
+    throw new SearchError('사용자 이름이 너무 길어요.', 400)
+  }
+  if (password.length > 512) {
+    throw new SearchError('비밀번호가 너무 길어요.', 400)
+  }
+  const nextUsername = username || target.username
+  const nextPassword = password || target.password
+  if (!nextUsername) {
+    throw new SearchError('사용자 이름을 적어 주세요.', 400)
+  }
+
+  if (target.source === 'manual') {
+    const stored = readStoredTargets()
+    const index = stored.findIndex((item) => item.id === id)
+    if (index === -1) {
+      throw new SearchError('보낼 곳을 찾을 수 없어요.', 404)
+    }
+    stored[index] = {
+      ...stored[index],
+      username: nextUsername,
+      password: nextPassword,
+    }
+    writeStoredTargets(stored)
+  } else {
+    const overrides = readCredentialOverrides()
+    overrides[id] = { username: nextUsername, password: nextPassword }
+    writeCredentialOverrides(overrides)
+  }
+
+  const updated = findTarget(id)
+  if (!updated) {
+    throw new SearchError('보낼 곳을 찾을 수 없어요.', 404)
+  }
+  return updated
 }
 
 /** 브라우저로 보내도 되는 모양. 비밀번호는 보내지 않고, 있는지만 알립니다. */
