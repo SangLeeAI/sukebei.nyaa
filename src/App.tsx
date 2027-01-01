@@ -12,6 +12,7 @@ import {
   LoaderCircle,
   Magnet,
   Search,
+  X,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -1649,6 +1650,62 @@ export default function App() {
           </section>
         ) : null}
       </div>
+      {selectedCount > 0 &&
+      !coverOpen &&
+      !conflictOpen &&
+      !pendingOpen &&
+      !qbitPromptOpen &&
+      !qbitManageOpen &&
+      !proxyOpen &&
+      !downloadDirOpen &&
+      !savedOpen ? (
+        <div
+          data-testid="selection-dock"
+          className="fixed right-3 top-3 z-40 flex items-center gap-2 rounded-xl border bg-card/95 p-2 shadow-lg backdrop-blur sm:right-4 sm:top-4"
+        >
+          <Badge
+            data-testid="selection-count"
+            variant="secondary"
+            className="px-2.5 py-1 text-sm tabular-nums"
+            aria-live="polite"
+            title="지금 선택한 글 개수. 스크롤해도 그대로 보입니다."
+          >
+            {selectedCount}개 선택
+          </Badge>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="dock-deselect-all"
+            title="선택을 모두 지웁니다."
+            aria-label="선택 해제"
+            disabled={downloading}
+            onClick={() => {
+              clearSelection()
+              setDownloadNote(null)
+            }}
+          >
+            <X data-icon="inline-start" />
+            <span className="hidden sm:inline">선택 해제</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            data-testid="dock-download-selected"
+            title="선택한 토렌트 받기"
+            aria-label={`선택한 토렌트 받기 (${selectedCount})`}
+            disabled={downloading}
+            onClick={() => void downloadChecked()}
+          >
+            {downloading ? (
+              <LoaderCircle className="animate-spin" data-icon="inline-start" />
+            ) : (
+              <Download data-icon="inline-start" />
+            )}
+            받기
+          </Button>
+        </div>
+      ) : null}
       <QbitPromptDialog
         open={qbitPromptOpen}
         count={promptIds.length}
